@@ -23,7 +23,7 @@ and its "Changes during the build" section.
 
 ## Rules
 
-- **No dependencies.** Scripts are Node 22+ ES modules using only Node's standard library. Don't
+- **No dependencies.** Scripts are Node ES modules (Node `^22.21.0 || >=24.5.0`, for `--use-env-proxy`; see `package.json`) using only Node's standard library. Don't
   add a `dependencies` field, a lockfile or a build step.
 - **Tests: `node --test`** from this folder. Run the file you're changing while you work, and the
   whole suite before you commit. Tests use temp folders, a temp HOME, real git, a fake Factory and

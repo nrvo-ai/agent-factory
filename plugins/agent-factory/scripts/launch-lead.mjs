@@ -21,7 +21,7 @@ import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
-import { STATE_FILE, loadCredentials } from './lib/agent.mjs';
+import { STATE_FILE, loadCredentials, normalizeFactoryUrl } from './lib/agent.mjs';
 import { leadSettings } from './lib/lead-settings.mjs';
 import { FactoryError, rpc } from './lib/rpc.mjs';
 import { readSettings, writeAtomic, writeSettings } from './lib/settings.mjs';
@@ -45,6 +45,8 @@ const PERSON_AUTH_VARS = [
   'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_SSH', 'GIT_SSH_COMMAND',
 ];
 const GIT_LOCATION_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'];
+// git's tracing, which can write request headers (a token) to a terminal or a file.
+const GIT_TRACE_VARS = ['GIT_TRACE', 'GIT_TRACE_CURL', 'GIT_TRACE_CURL_NO_DATA', 'GIT_TRACE_PACKET', 'GIT_TRACE_PACK_ACCESS', 'GIT_TRACE_PACKFILE', 'GIT_TRACE_PERFORMANCE', 'GIT_TRACE_SETUP', 'GIT_TRACE_SHALLOW', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF', 'GIT_TRACE_REDACT', 'GIT_CURL_VERBOSE'];
 // The `env …` prefix of the lead's pane command. The lead's whole session runs without the
 // person's credentials, without their global or system git config (so neither their credential
 // helpers nor their url rewrites, e.g. https -> their SSH key, apply), and with an empty gh
@@ -53,7 +55,7 @@ const GIT_LOCATION_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_CO
 // lead reads the config the clone's trust was written to. This runs inside the pane command, so
 // the tmux server's global environment can't override any of it.
 function leadEnv({ claudeConfigDir, ghConfigDir }) {
-  const unset = [...PERSON_AUTH_VARS, ...GIT_LOCATION_VARS, ...(claudeConfigDir ? [] : ['CLAUDE_CONFIG_DIR'])];
+  const unset = [...PERSON_AUTH_VARS, ...GIT_LOCATION_VARS, ...GIT_TRACE_VARS, ...(claudeConfigDir ? [] : ['CLAUDE_CONFIG_DIR'])];
   return [
     'env', ...unset.flatMap((v) => ['-u', v]),
     ...(claudeConfigDir ? [`CLAUDE_CONFIG_DIR=${claudeConfigDir}`] : []),
@@ -106,6 +108,7 @@ function gitEnv(token, extraConfig = []) {
   const env = { ...process.env };
   for (const k of Object.keys(env)) {
     if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k) || /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)$/.test(k)) delete env[k];
+    if (/^GIT_TRACE/.test(k) || k === 'GIT_CURL_VERBOSE') delete env[k];
   }
   for (const k of PERSON_AUTH_VARS) delete env[k];
   env.GIT_ASKPASS = '';
@@ -144,10 +147,15 @@ function leadFolder(leadDir, parts, { create = false } = {}) {
 // The factory credential helper as the only helper (the empty entry clears any inherited list),
 // as `git config` argument lists. Rewritten on every launch and relaunch, so the helper path
 // follows the installed plugin.
+// --use-env-proxy: inside a lead's sandbox the only way out is the sandbox's proxy (HTTPS_PROXY),
+// which Node's fetch ignores without it (Node 22.21 / 24.5 and later; see package.json engines).
+export const credentialHelperCommand = (pluginRoot, dataDir) =>
+  `!node --use-env-proxy ${shellQuote(join(pluginRoot, 'scripts', 'git-credential-factory'))} ${shellQuote(dataDir)}`;
+
 async function setHelper(gitConfig, pluginRoot, dataDir) {
   await succeeds(gitConfig(['--unset-all', 'credential.helper'])); // exits 5 when none is set
   await gitConfig(['--add', 'credential.helper', '']);
-  await gitConfig(['--add', 'credential.helper', `!node ${shellQuote(join(pluginRoot, 'scripts', 'git-credential-factory'))} ${shellQuote(dataDir)}`]);
+  await gitConfig(['--add', 'credential.helper', credentialHelperCommand(pluginRoot, dataDir)]);
 }
 
 // A relaunch's only change to a lead's clone, without running git in it: the helper is set in a
@@ -299,7 +307,7 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     throw fail(`The card has no usable repository: ${JSON.stringify(repo)}`);
   }
   const prNumber = card.source === 'pr' && Number.isInteger(card.sourceNumber) ? card.sourceNumber : undefined;
-  const factoryUrl = typeof orc.factory_url === 'string' && orc.factory_url ? orc.factory_url : creds.factoryUrl;
+  const factoryUrl = typeof orc.factory_url === 'string' && orc.factory_url ? normalizeFactoryUrl(orc.factory_url) : creds.factoryUrl;
   const clonesDir = resolve(expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
   const [owner, name] = repo.split('/');
   const cache = join(clonesDir, owner, `${name}.git`);

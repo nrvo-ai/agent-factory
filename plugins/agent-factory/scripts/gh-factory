@@ -1,7 +1,8 @@
-#!/usr/bin/env node
+#!/usr/bin/env -S node --use-env-proxy
 // `gh-factory <dataDir> -- <gh args...>`: runs gh as the lead's GitHub token (factory[bot]).
 // The token reaches gh only through its environment, never argv. Merging or marking a PR ready is
-// refused (see lib/gh-guard.mjs).
+// refused (see lib/gh-guard.mjs). --use-env-proxy (the shebang): in the lead's sandbox, Factory is
+// reachable only through the sandbox's proxy (HTTPS_PROXY), which Node's fetch ignores without it.
 
 import { spawn } from 'node:child_process';
 import { refusedGhCall } from './lib/gh-guard.mjs';

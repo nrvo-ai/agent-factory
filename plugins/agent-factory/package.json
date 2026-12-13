@@ -2,5 +2,6 @@
   "name": "agent-factory",
   "private": true,
   "type": "module",
+  "engines": { "node": "^22.21.0 || >=24.5.0" },
   "scripts": { "test": "node --test" }
 }

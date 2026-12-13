@@ -35,12 +35,15 @@ export function agentRef(agent) {
     : { leadId: agent.id, key: agent.key };
 }
 
+// The Factory base URL without trailing slashes, so `<url>/api/rpc/<op>` has no `//`.
+export const normalizeFactoryUrl = (url) => String(url).replace(/\/+$/, '');
+
 // { factoryUrl, token }, or null when the file is missing, malformed or incomplete.
 export function loadCredentials(dataDir) {
   try {
     const c = JSON.parse(readFileSync(join(dataDir, 'credentials.json'), 'utf8'));
     if (typeof c?.factoryUrl !== 'string' || typeof c?.token !== 'string') return null;
-    return { factoryUrl: c.factoryUrl, token: c.token };
+    return { factoryUrl: normalizeFactoryUrl(c.factoryUrl), token: c.token };
   } catch {
     return null;
   }

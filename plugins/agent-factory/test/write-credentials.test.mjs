@@ -39,3 +39,12 @@ test('write-credentials does nothing when an option is missing', () => {
     assert.equal(existsSync(file), false);
   }
 });
+
+test('write-credentials saves the Factory URL without a trailing slash', () => {
+  const { r, file } = run({
+    CLAUDE_PLUGIN_OPTION_FACTORY_URL: 'https://f.example/',
+    CLAUDE_PLUGIN_OPTION_FACTORY_TOKEN: 'secret-token',
+  });
+  assert.equal(r.status, 0);
+  assert.equal(JSON.parse(readFileSync(file, 'utf8')).factoryUrl, 'https://f.example');
+});

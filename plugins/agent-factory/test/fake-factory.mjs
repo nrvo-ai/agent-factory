@@ -1,5 +1,6 @@
 // A fake Factory HTTP server for tests: POST /api/rpc/<op> with the real reply envelope.
 import { createServer } from 'node:http';
+import { createServer as createTlsServer } from 'node:https';
 
 const STATUS_BY_CODE = {
   bad_request: 400,
@@ -10,10 +11,11 @@ const STATUS_BY_CODE = {
   unavailable: 503,
 };
 
-export async function startFakeFactory(handlers = {}) {
+// With `tls` ({ key, cert }), it serves https on `localhost` instead of http on 127.0.0.1.
+export async function startFakeFactory(handlers = {}, { tls } = {}) {
   const table = { ...handlers };
   const calls = [];
-  const server = createServer(async (req, res) => {
+  const listener = async (req, res) => {
     const send = (status, body) => {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(body));
@@ -46,9 +48,10 @@ export async function startFakeFactory(handlers = {}) {
     } catch (e) {
       send(500, { ok: false, error: { code: 'unavailable', message: String(e?.message ?? e) } });
     }
-  });
+  };
+  const server = tls ? createTlsServer(tls, listener) : createServer(listener);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  const url = `http://127.0.0.1:${server.address().port}`;
+  const url = tls ? `https://localhost:${server.address().port}` : `http://127.0.0.1:${server.address().port}`;
   return {
     url,
     calls,

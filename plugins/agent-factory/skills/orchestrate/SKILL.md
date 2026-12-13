@@ -54,7 +54,8 @@ The plugin's commands, exactly:
 
 ### 1. Check prerequisites
 
-Run `command -v tmux git gh node` and `node --version` (22 or later). On Linux also
+Run `command -v tmux git gh node` and `node --version` (22.21 or later in the 22 line, or 24.5 or
+later: the leads' helpers need Node's `--use-env-proxy`). On Linux also
 `command -v bwrap socat` (the leads' sandbox needs them). Check the saved Factory credentials exist
 without reading them: `test -s "${CLAUDE_PLUGIN_DATA}/credentials.json" && echo ok`. Then call the
 Factory tool `me_get`.
@@ -63,7 +64,7 @@ Report everything missing at once, with the install command, and stop:
 
 - Debian or Ubuntu: `sudo apt install tmux git gh nodejs bubblewrap socat`. Fedora:
   `sudo dnf install tmux git gh nodejs bubblewrap socat`. macOS: `brew install tmux git gh node`.
-  Node 22 or later: https://nodejs.org.
+  Node 22.21+ or 24.5+: https://nodejs.org.
 - No credentials file, or no Factory tools, or `me_get` fails: the plugin options are not set.
   Tell the person to set `factory_url` and `factory_token` (a Factory personal access token) for
   the agent-factory plugin in `/plugin`, then start a new session here. Never ask for the token in

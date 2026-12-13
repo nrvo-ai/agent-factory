@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,7 +9,9 @@ import { writeSettings } from '../scripts/lib/settings.mjs';
 import { STATE_FILE } from '../scripts/lib/agent.mjs';
 import { FactoryError } from '../scripts/lib/rpc.mjs';
 import { leadToken } from '../scripts/lib/token.mjs';
+import { credentialHelperCommand } from '../scripts/launch-lead.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
+import { localhostCert, startRecordingProxy } from './recording-proxy.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(here, '..', 'scripts', 'git-credential-factory');
@@ -88,9 +90,10 @@ test('leadToken throws the FactoryError on not_found', async () => {
 });
 
 // Async on purpose: the fake Factory lives in this process, so a blocking spawn would deadlock.
-const run = (args, { cwd, input = '', env = process.env }) =>
+const run = (args, opts) => runCmd(process.execPath, args, opts);
+const runCmd = (cmd, args, { cwd, input = '', env = process.env }) =>
   new Promise((resolve) => {
-    const c = spawn(process.execPath, args, { cwd, env });
+    const c = spawn(cmd, args, { cwd, env });
     let stdout = '';
     let stderr = '';
     c.stdout.on('data', (d) => (stdout += d));
@@ -200,6 +203,56 @@ test('a corrupt cache file is replaced by a fresh token', async () => {
     assert.equal((await leadToken({ worktree, dataDir })).token, 'ghs_1');
     assert.equal(JSON.parse(readFileSync(cache, 'utf8')).token, 'ghs_1');
   } finally {
+    await f.close();
+  }
+});
+
+// The environment of a sandboxed lead command: only the sandbox's proxy leads out.
+function behindProxy(proxyUrl, certFile) {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(k) || k === 'NODE_USE_ENV_PROXY') delete env[k];
+  return { ...env, HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, NODE_EXTRA_CA_CERTS: certFile };
+}
+
+test('the credential helper and gh-factory reach Factory through the sandbox proxy (HTTPS_PROXY)', async (t) => {
+  const work = tmp();
+  const tls = localhostCert(work);
+  if (!tls) return t.skip('openssl is not installed');
+  const state = { expires: Date.now() + 3600_000 };
+  const f = await startFakeFactory({ 'github.token': tokenHandler(state) }, { tls });
+  const proxy = await startRecordingProxy();
+  try {
+    const { root, worktree, dataDir } = setup(f.url);
+    const target = new URL(f.url).host;
+    const env = behindProxy(proxy.url, tls.certFile);
+    const cache = join(git(worktree, 'rev-parse', '--absolute-git-dir'), 'agent-factory-token');
+    const credentialInput = 'protocol=https\nhost=github.com\n\n';
+
+    // The helper exactly as the launcher configures it in a lead's clone; git runs a `!` helper
+    // through the shell, with the action appended.
+    const helper = credentialHelperCommand(join(here, '..'), dataDir);
+    assert.ok(helper.startsWith('!'));
+    const viaGit = await runCmd('sh', ['-c', `${helper.slice(1)} get`], { cwd: worktree, env, input: credentialInput });
+    assert.equal(viaGit.stdout, 'username=x-access-token\npassword=ghs_1\n');
+    assert.deepEqual(proxy.connects, [target]);
+
+    // gh-factory, started by its own shebang as a lead runs it.
+    rmSync(cache);
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\necho "TOKEN=$GH_TOKEN"\n', { mode: 0o755 });
+    const gh = await runCmd(GH, [dataDir, '--', 'repo', 'view'], { cwd: worktree, env: { ...env, PATH: `${bin}:${env.PATH}` } });
+    assert.equal(gh.status, 0, gh.stderr);
+    assert.match(gh.stdout, /^TOKEN=ghs_2$/m);
+    assert.deepEqual(proxy.connects, [target, target]);
+
+    // The check is live: node without the proxy option goes around the proxy.
+    rmSync(cache);
+    const direct = await runCmd(process.execPath, [HELPER, dataDir, 'get'], { cwd: worktree, env, input: credentialInput });
+    assert.equal(direct.stdout, 'username=x-access-token\npassword=ghs_3\n');
+    assert.equal(proxy.connects.length, 2);
+  } finally {
+    await proxy.close();
     await f.close();
   }
 });

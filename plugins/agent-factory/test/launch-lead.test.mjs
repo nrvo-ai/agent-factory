@@ -29,9 +29,10 @@ const PERSON_AUTH_VARS = [
 ];
 // What the pane command runs before `claude`.
 const GIT_LOCATION_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'];
+const GIT_TRACE_VARS = ['GIT_TRACE', 'GIT_TRACE_CURL', 'GIT_TRACE_CURL_NO_DATA', 'GIT_TRACE_PACKET', 'GIT_TRACE_PACK_ACCESS', 'GIT_TRACE_PACKFILE', 'GIT_TRACE_PERFORMANCE', 'GIT_TRACE_SETUP', 'GIT_TRACE_SHALLOW', 'GIT_TRACE2', 'GIT_TRACE2_EVENT', 'GIT_TRACE2_PERF', 'GIT_TRACE_REDACT', 'GIT_CURL_VERBOSE'];
 const leadEnvArgs = (dataDir, claudeConfigDir = null) => [
   'env',
-  ...[...PERSON_AUTH_VARS, ...GIT_LOCATION_VARS, ...(claudeConfigDir ? [] : ['CLAUDE_CONFIG_DIR'])].flatMap((v) => ['-u', v]),
+  ...[...PERSON_AUTH_VARS, ...GIT_LOCATION_VARS, ...GIT_TRACE_VARS, ...(claudeConfigDir ? [] : ['CLAUDE_CONFIG_DIR'])].flatMap((v) => ['-u', v]),
   ...(claudeConfigDir ? [`CLAUDE_CONFIG_DIR=${claudeConfigDir}`] : []),
   'GIT_ASKPASS=', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', `GH_CONFIG_DIR=${join(dataDir, 'gh-empty')}`,
 ];
@@ -206,7 +207,7 @@ test('creates the cache, the lead clone, lead file, settings and exclude, and st
       .split('\n');
     assert.equal(helpers.length, 2);
     assert.equal(helpers[0], '');
-    assert.equal(helpers[1], `!node '${HELPER}' '${s.dataDir}'`);
+    assert.equal(helpers[1], `!node --use-env-proxy '${HELPER}' '${s.dataDir}'`);
     assert.equal(git(s.clone, 'config', '--local', 'user.name'), 'agent-factory[bot]');
     assert.equal(git(s.clone, 'config', '--local', 'user.email'), 'agent-factory@users.noreply.github.com');
 
@@ -616,7 +617,7 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
     const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
       .replace(/\n$/, '')
       .split('\n');
-    assert.deepEqual(helpers, ['', `!node '${join(newRoot, 'scripts', 'git-credential-factory')}' '${newData}'`]);
+    assert.deepEqual(helpers, ['', `!node --use-env-proxy '${join(newRoot, 'scripts', 'git-credential-factory')}' '${newData}'`]);
     // Relaunch edits a copy of the config file: it never runs git in the lead's clone.
     const relaunchGit = s.calls.slice(s.calls.findIndex((c) => c.cmd === 'tmux' && c.args[0] === 'new-session') + 1).filter((c) => c.cmd === 'git');
     assert.ok(relaunchGit.length > 0);
@@ -787,7 +788,7 @@ test('the person\'s askpass, SSH agent and tokens never reach the launcher\'s gi
     // The lead session's env blanks GIT_ASKPASS and unsets the rest: the same request fails too.
     const start = s.calls.find((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
     const session = sessionEnv(start.args);
-    assert.deepEqual(session.unset, [...PERSON_AUTH_VARS, ...GIT_LOCATION_VARS, 'CLAUDE_CONFIG_DIR']);
+    assert.deepEqual(session.unset, [...PERSON_AUTH_VARS, ...GIT_LOCATION_VARS, ...GIT_TRACE_VARS, 'CLAUDE_CONFIG_DIR']);
     const leadEnv = applySessionEnv({ ...process.env, HOME: s.home, GIT_TERMINAL_PROMPT: '0' }, session);
     const l = await run('git', ['credential', 'fill'], { cwd: worktree, env: leadEnv, input: 'protocol=https\nhost=example.com\n\n' });
     assert.notEqual(l.status, 0);
@@ -1166,4 +1167,38 @@ test('the CLI takes --relaunch --nudge', async () => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /No orchestrator/);
   assert.doesNotMatch(r.stderr, /usage/);
+});
+
+test('git tracing variables never reach the launcher\'s git or the lead session', async () => {
+  const s = await setup();
+  const vars = { GIT_TRACE: '1', GIT_TRACE_CURL: '1', GIT_TRACE_PACKET: '1', GIT_CURL_VERBOSE: '1', GIT_TRACE_REDACT: '0' };
+  const saved = Object.fromEntries(Object.keys(vars).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, vars);
+  try {
+    await launch(s);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await s.f.close();
+  }
+  for (const c of s.calls.filter((x) => x.cmd === 'git')) {
+    for (const k of Object.keys(vars)) assert.equal(c.opts.env?.[k], undefined, `${k} in git ${c.args.join(' ')}`);
+  }
+  const start = s.calls.find((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
+  for (const k of Object.keys(vars)) assert.ok(sessionEnv(start.args).unset.includes(k), k);
+});
+
+test('a Factory URL with a trailing slash is saved without it', async () => {
+  const s = await setup();
+  try {
+    const orcFile = join(s.orchestratorDir, STATE_FILE);
+    const orc = readSettings(orcFile);
+    writeSettings(orcFile, { ...orc.data, factory_url: `${s.f.url}/` }, orc.body);
+    const { worktree } = await launch(s);
+    assert.equal(readSettings(join(worktree, STATE_FILE)).data.factory_url, s.f.url);
+  } finally {
+    await s.f.close();
+  }
 });

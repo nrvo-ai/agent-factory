@@ -18,7 +18,9 @@ The design is in [the spec](../../docs/superpowers/specs/2026-12-13-agent-factor
 ## Requirements
 
 - **Claude Code 2.1.346 or later.** Plugin monitors were checked on that version.
-- **Node.js 22 or later**, **tmux**, **git** and **gh** on your PATH.
+- **Node.js 22.21 or later in the 22 line, or 24.5 or later**, **tmux**, **git** and **gh** on your
+  PATH. The leads' credential helper and `gh-factory` run Node with `--use-env-proxy`, so their
+  calls to Factory go through the sandbox's proxy; older Node versions don't have that option.
 - **On Linux, `bubblewrap` and `socat`** for the leads' sandbox
   (`sudo apt install bubblewrap socat`, or `sudo dnf install bubblewrap socat`). macOS needs
   nothing extra.

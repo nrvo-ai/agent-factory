@@ -4,6 +4,7 @@
 
 import { chmodSync, mkdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { normalizeFactoryUrl } from './lib/agent.mjs';
 
 try {
   const url = process.env.CLAUDE_PLUGIN_OPTION_FACTORY_URL;
@@ -13,7 +14,7 @@ try {
     mkdirSync(dir, { recursive: true });
     const file = join(dir, 'credentials.json');
     const tmp = `${file}.${process.pid}.tmp`;
-    writeFileSync(tmp, JSON.stringify({ factoryUrl: url, token }), { mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify({ factoryUrl: normalizeFactoryUrl(url), token }), { mode: 0o600 });
     chmodSync(tmp, 0o600);
     renameSync(tmp, file);
   }

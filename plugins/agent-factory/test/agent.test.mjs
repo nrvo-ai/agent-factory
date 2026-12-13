@@ -53,3 +53,9 @@ test('loadCredentials reads the saved credentials', () => {
   writeFileSync(join(d, 'credentials.json'), JSON.stringify({ factoryUrl: 'https://f.example', token: 't' }));
   assert.deepEqual(loadCredentials(d), { factoryUrl: 'https://f.example', token: 't' });
 });
+
+test('loadCredentials drops a trailing slash from the Factory URL', () => {
+  const d = tmp();
+  writeFileSync(join(d, 'credentials.json'), JSON.stringify({ factoryUrl: 'https://f.example//', token: 't' }));
+  assert.deepEqual(loadCredentials(d), { factoryUrl: 'https://f.example', token: 't' });
+});
