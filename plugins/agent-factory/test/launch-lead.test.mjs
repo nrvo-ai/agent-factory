@@ -1,0 +1,451 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { STATE_FILE } from '../scripts/lib/agent.mjs';
+import { readSettings, writeSettings } from '../scripts/lib/settings.mjs';
+import { leadSettings } from '../scripts/lib/lead-settings.mjs';
+import { launchLead, relaunchLead } from '../scripts/launch-lead.mjs';
+import { startFakeFactory } from './fake-factory.mjs';
+
+const here = dirname(fileURLToPath(import.meta.url));
+const PLUGIN_ROOT = join(here, '..');
+const HELPER = join(PLUGIN_ROOT, 'scripts', 'git-credential-factory');
+const execFileP = promisify(execFile);
+
+const ORC_KEY = 'fak_ORCHESTRATORSECRET';
+const LEAD_KEY = 'fak_LEADSECRET';
+const GH_TOKEN = 'ghs_GITHUBSECRET';
+const PAT = 'fpat_PERSONSECRET';
+const SECRETS = [ORC_KEY, LEAD_KEY, GH_TOKEN, PAT, Buffer.from(`x-access-token:${GH_TOKEN}`).toString('base64')];
+
+const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'af-launch-')));
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: cleanGitEnv() }).trim();
+function cleanGitEnv(extra = {}) {
+  const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...extra };
+  for (const k of Object.keys(env)) if (/^GIT_(DIR|WORK_TREE|INDEX_FILE)$/.test(k)) delete env[k];
+  return env;
+}
+
+// "GitHub": a bare repo whose default branch is `trunk` (so the launcher must read it), with a
+// repo file, a PR branch `fix-thing` and its `refs/pull/7/head`.
+function makeGitHub(root) {
+  const src = join(root, 'src');
+  mkdirSync(join(src, '.claude'), { recursive: true });
+  git(src, 'init', '-q', '-b', 'trunk');
+  writeFileSync(join(src, '.claude', 'agent-factory.md'), '---\nallowed_domains: ["*.ytimg.com"]\n---\nNotes.\n');
+  git(src, 'add', '.');
+  git(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'init');
+  git(src, 'checkout', '-q', '-b', 'fix-thing');
+  git(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '--allow-empty', '-m', 'pr work');
+  git(src, 'checkout', '-q', 'trunk');
+  const bare = join(root, 'github', 'o', 'r.git');
+  mkdirSync(dirname(bare), { recursive: true });
+  git(root, 'clone', '-q', '--bare', src, bare);
+  git(bare, 'update-ref', 'refs/pull/7/head', 'refs/heads/fix-thing');
+  return bare;
+}
+
+async function setup({ card = {}, register } = {}) {
+  const root = tmp();
+  const bare = makeGitHub(root);
+  const home = join(root, 'home');
+  mkdirSync(home);
+  const registered = [];
+  const f = await startFakeFactory({
+    'cards.get': (input) => ({
+      id: input.cardId,
+      teamId: 'team_1',
+      repoId: 'repo_1',
+      repoFullName: 'o/r',
+      title: 'CSV export',
+      source: 'issue',
+      sourceNumber: 12,
+      lane: 'starting',
+      pull: null,
+      ...card,
+    }),
+    'leads.register': (input) => {
+      registered.push(input);
+      if (register) {
+        const out = register(input);
+        if (out) return out;
+      }
+      return { leadId: 'lead_1', key: LEAD_KEY, label: `lead:${input.feature}` };
+    },
+    'github.token': () => ({ token: GH_TOKEN, expiresAt: new Date(Date.now() + 3600_000).toISOString(), repoFullName: 'o/r' }),
+  });
+  const dataDir = join(root, 'data');
+  mkdirSync(dataDir);
+  writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: f.url, token: PAT }));
+  const orchestratorDir = join(root, 'orc');
+  writeSettings(join(orchestratorDir, STATE_FILE), {
+    role: 'orchestrator',
+    factory_url: f.url,
+    team_id: 'team_1',
+    orchestrator_id: 'orc_1',
+    key: ORC_KEY,
+    host: 'box',
+    max_leads: 3,
+    clones_dir: join(root, 'clones'),
+  });
+  const calls = [];
+  const sessions = new Set();
+  // Real git (with "GitHub" redirected to the bare repo through the same env config the
+  // launcher uses), fake tmux.
+  const exec = async (cmd, args, opts = {}) => {
+    calls.push({ cmd, args: [...args], opts });
+    if (cmd === 'tmux') {
+      if (args[0] === 'has-session') {
+        if (!sessions.has(args[2].replace(/^=/, ''))) throw Object.assign(new Error('no session'), { code: 1 });
+        return { stdout: '' };
+      }
+      if (args[0] === 'new-session') sessions.add(args[args.indexOf('-s') + 1]);
+      return { stdout: '' };
+    }
+    const env = { ...(opts.env ?? process.env) };
+    const n = Number(env.GIT_CONFIG_COUNT ?? 0);
+    env[`GIT_CONFIG_KEY_${n}`] = `url.${bare}.insteadOf`;
+    env[`GIT_CONFIG_VALUE_${n}`] = 'https://github.com/o/r.git';
+    env.GIT_CONFIG_COUNT = String(n + 1);
+    const { stdout } = await execFileP(cmd, args, { ...opts, env, encoding: 'utf8' });
+    return { stdout };
+  };
+  const clone = join(root, 'clones', 'o', 'r');
+  return { root, bare, home, f, registered, dataDir, orchestratorDir, calls, sessions, exec, clone };
+}
+
+const launch = (s, extra = {}) =>
+  launchLead({
+    orchestratorDir: s.orchestratorDir,
+    cardId: 'card_1',
+    feature: 'csv-export',
+    pluginRoot: PLUGIN_ROOT,
+    dataDir: s.dataDir,
+    exec: s.exec,
+    home: s.home,
+    ...extra,
+  });
+
+test('creates the clone, worktree, lead file, settings and exclude, and starts tmux', async () => {
+  const s = await setup();
+  try {
+    const out = await launch(s);
+    const worktree = join(s.clone, '.claude', 'worktrees', 'af-csv-export');
+    assert.deepEqual(out, { leadId: 'lead_1', label: 'lead:csv-export', worktree, tmuxSession: 'af-csv-export' });
+
+    // Registered with the orchestrator's key and the launch facts; no prNumber for an issue card.
+    assert.equal(s.registered.length, 1);
+    const reg = s.registered[0];
+    assert.deepEqual(reg.orchestrator, { orchestratorId: 'orc_1', key: ORC_KEY });
+    assert.equal(reg.cardId, 'card_1');
+    assert.equal(reg.feature, 'csv-export');
+    assert.equal(reg.branch, 'feat/csv-export');
+    assert.equal(reg.tmuxSession, 'af-csv-export');
+    assert.equal(typeof reg.host, 'string');
+    assert.ok(reg.host.length > 0);
+    assert.equal('prNumber' in reg, false);
+    // github.token was asked for with the new lead's key.
+    const tokenCall = s.f.calls.find((c) => c.op === 'github.token');
+    assert.deepEqual(tokenCall.input, { lead: { leadId: 'lead_1', key: LEAD_KEY } });
+
+    // The factory's clone: remote, and credential helpers reset to the factory helper only.
+    assert.equal(git(s.clone, 'config', 'remote.origin.url'), 'https://github.com/o/r.git');
+    const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
+      .replace(/\n$/, '')
+      .split('\n');
+    assert.equal(helpers.length, 2);
+    assert.equal(helpers[0], '');
+    assert.equal(helpers[1], `!node '${HELPER}' '${s.dataDir}'`);
+
+    // The worktree is on feat/csv-export from origin/trunk.
+    assert.equal(git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feat/csv-export');
+    assert.equal(git(worktree, 'rev-parse', 'HEAD'), git(s.bare, 'rev-parse', 'refs/heads/trunk'));
+
+    // The lead's state file.
+    const leadFile = join(worktree, STATE_FILE);
+    assert.equal(statSync(leadFile).mode & 0o777, 0o600);
+    const { data } = readSettings(leadFile);
+    assert.deepEqual(data, {
+      role: 'lead',
+      factory_url: s.f.url,
+      card_id: 'card_1',
+      lead_id: 'lead_1',
+      key: LEAD_KEY,
+      label: 'lead:csv-export',
+      branch: 'feat/csv-export',
+      repo: 'o/r',
+      default_branch: 'trunk',
+      plan_first: false,
+      status: 'planning',
+      tmux_session: 'af-csv-export',
+      orchestrator_dir: s.orchestratorDir,
+    });
+
+    // The lead's sandbox settings.
+    const settingsFile = join(worktree, '.claude', 'settings.local.json');
+    assert.equal(statSync(settingsFile).mode & 0o777, 0o600);
+    const settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
+    assert.deepEqual(
+      settings,
+      leadSettings({ factoryHost: '127.0.0.1', cloneGitDir: join(s.clone, '.git'), extraDomains: ['*.ytimg.com'], home: s.home }),
+    );
+
+    // Excluded from git, so the worktree stays clean.
+    const exclude = readFileSync(join(s.clone, '.git', 'info', 'exclude'), 'utf8').split('\n');
+    assert.ok(exclude.includes('.claude/*.local.md'));
+    assert.ok(exclude.includes('.claude/settings.local.json'));
+    assert.equal(git(worktree, 'status', '--porcelain'), '');
+
+    // The orchestrator's index of leads.
+    const index = JSON.parse(readFileSync(join(s.orchestratorDir, '.claude', 'agent-factory', 'leads.json'), 'utf8'));
+    assert.deepEqual(index, [worktree]);
+
+    // tmux, last, with the first prompt as one argv entry.
+    const tmux = s.calls.filter((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
+    assert.equal(tmux.length, 1);
+    assert.deepEqual(tmux[0].args, [
+      'new-session', '-d', '-s', 'af-csv-export', '-c', worktree,
+      'claude', '--permission-mode', 'auto', 'You are a factory lead. Run /agent-factory:lead.',
+    ]);
+    assert.equal(s.calls.at(-1), tmux[0]);
+
+    // Every git call ignores global and system config.
+    for (const c of s.calls.filter((x) => x.cmd === 'git')) {
+      assert.equal(c.opts.env?.GIT_CONFIG_GLOBAL, '/dev/null', c.args.join(' '));
+      assert.equal(c.opts.env?.GIT_CONFIG_NOSYSTEM, '1', c.args.join(' '));
+    }
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('no key or token appears in any argv', async () => {
+  const s = await setup();
+  try {
+    const out = await launch(s);
+    assert.ok(s.calls.length > 0);
+    for (const c of s.calls) {
+      const argv = [c.cmd, ...c.args].join('\n');
+      for (const secret of SECRETS) assert.equal(argv.includes(secret), false, `${secret} in ${c.cmd} ${c.args.join(' ')}`);
+    }
+    // Nor in the clone's git config, nor in the result.
+    const config = readFileSync(join(s.clone, '.git', 'config'), 'utf8');
+    for (const secret of SECRETS) {
+      assert.equal(config.includes(secret), false);
+      assert.equal(JSON.stringify(out).includes(secret), false);
+    }
+    // The launcher's own fetches authenticated as the lead, through the environment.
+    const fetch = s.calls.find((c) => c.cmd === 'git' && c.args.includes('fetch'));
+    const env = fetch.opts.env;
+    const keys = Array.from({ length: Number(env.GIT_CONFIG_COUNT) }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]);
+    assert.deepEqual(keys, [
+      ['http.https://github.com/.extraHeader', `Authorization: Basic ${Buffer.from(`x-access-token:${GH_TOKEN}`).toString('base64')}`],
+    ]);
+  } finally {
+    await s.f.close();
+  }
+});
+
+// Async on purpose: the fake Factory lives in this process.
+const run = (cmd, args, { cwd, env, input = '' }) =>
+  new Promise((resolve) => {
+    const c = spawn(cmd, args, { cwd, env });
+    let stdout = '';
+    let stderr = '';
+    c.stdout.on('data', (d) => (stdout += d));
+    c.stderr.on('data', (d) => (stderr += d));
+    c.on('close', (status) => resolve({ status, stdout, stderr }));
+    c.stdin.end(input);
+  });
+
+test('factory clone ignores global credential helpers', async () => {
+  const s = await setup();
+  try {
+    // The person's global git config has a helper that would hand out their credentials.
+    const record = join(s.root, 'person-helper-ran');
+    const personHelper = join(s.root, 'person-helper');
+    writeFileSync(personHelper, `#!/bin/sh\necho ran >> '${record}'\necho username=person\necho password=PERSONPASSWORD\n`);
+    chmodSync(personHelper, 0o755);
+    writeFileSync(join(s.home, '.gitconfig'), `[credential]\n\thelper = ${personHelper}\n`);
+
+    const { worktree } = await launch(s);
+    assert.equal(existsSync(record), false);
+
+    // Later, the lead's own git in its worktree (the person's HOME, no overrides) asks for
+    // github.com credentials: only the factory helper answers, with the lead's token.
+    const env = { ...process.env, HOME: s.home, GIT_TERMINAL_PROMPT: '0' };
+    delete env.GIT_CONFIG_GLOBAL;
+    delete env.GIT_CONFIG_NOSYSTEM;
+    for (const k of Object.keys(env)) if (k.startsWith('GIT_CONFIG_')) delete env[k];
+    const r = await run('git', ['credential', 'fill'], { cwd: worktree, env, input: 'protocol=https\nhost=github.com\n\n' });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^username=x-access-token$/m);
+    assert.match(r.stdout, new RegExp(`^password=${GH_TOKEN}$`, 'm'));
+    assert.equal(existsSync(record), false);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('picks a free suffix: an existing worktree folder', async () => {
+  const s = await setup();
+  try {
+    mkdirSync(join(s.clone, '.claude', 'worktrees', 'af-csv-export'), { recursive: true });
+    const out = await launch(s);
+    assert.equal(out.tmuxSession, 'af-csv-export-2');
+    assert.equal(out.label, 'lead:csv-export-2');
+    assert.deepEqual(s.registered.map((r) => r.feature), ['csv-export-2']);
+    assert.equal(s.registered[0].branch, 'feat/csv-export-2');
+    assert.equal(git(out.worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feat/csv-export-2');
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('picks a free suffix: a running tmux session', async () => {
+  const s = await setup();
+  try {
+    s.sessions.add('af-csv-export');
+    const out = await launch(s);
+    assert.equal(out.tmuxSession, 'af-csv-export-2');
+    assert.deepEqual(s.registered.map((r) => r.feature), ['csv-export-2']);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('picks a free suffix: a label conflict from Factory', async () => {
+  const s = await setup({
+    register: (input) =>
+      input.feature === 'csv-export' ? { error: { code: 'conflict', message: 'The label lead:csv-export is already in use in o/r.' } } : null,
+  });
+  try {
+    const out = await launch(s);
+    assert.deepEqual(s.registered.map((r) => r.feature), ['csv-export', 'csv-export-2']);
+    assert.equal(out.label, 'lead:csv-export-2');
+    assert.equal(out.tmuxSession, 'af-csv-export-2');
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('gives up after 5 label conflicts, and fails on any other conflict', async () => {
+  const s = await setup({ register: () => ({ error: { code: 'conflict', message: 'The label is already in use.' } }) });
+  try {
+    await assert.rejects(launch(s), /label/);
+    assert.equal(s.registered.length, 5);
+    assert.equal(s.calls.some((c) => c.cmd === 'tmux' && c.args[0] === 'new-session'), false);
+  } finally {
+    await s.f.close();
+  }
+  const t = await setup({ register: () => ({ error: { code: 'conflict', message: 'This card already has a lead.' } }) });
+  try {
+    await assert.rejects(launch(t), /already has a lead/);
+    assert.equal(t.registered.length, 1);
+  } finally {
+    await t.f.close();
+  }
+});
+
+test('adopting a PR registers with prNumber and checks out the PR branch', async () => {
+  const s = await setup({ card: { source: 'pr', sourceNumber: 7, pull: { number: 7, labels: ['plan-first'] } } });
+  try {
+    const out = await launch(s);
+    assert.equal(s.registered[0].prNumber, 7);
+    assert.equal(git(out.worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), 'fix-thing');
+    assert.equal(git(out.worktree, 'rev-parse', 'HEAD'), git(s.bare, 'rev-parse', 'refs/heads/fix-thing'));
+    assert.equal(git(out.worktree, 'rev-parse', '--abbrev-ref', '@{upstream}'), 'origin/fix-thing');
+    const { data } = readSettings(join(out.worktree, STATE_FILE));
+    assert.equal(data.pr_number, 7);
+    assert.equal(data.branch, 'fix-thing');
+    assert.equal(data.plan_first, true);
+    assert.equal(data.default_branch, 'trunk');
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('lead settings deny force-push, merge and ready, and allow the Factory host', () => {
+  const s = leadSettings({ factoryHost: 'factory.example', cloneGitDir: '/c/o/r/.git', extraDomains: ['*.ytimg.com'], home: '/h' });
+  assert.deepEqual(s, {
+    sandbox: {
+      enabled: true,
+      autoAllowBashIfSandboxed: true,
+      excludedCommands: ['docker *', 'docker compose *'],
+      network: {
+        allowedDomains: ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org', 'factory.example', '*.ytimg.com'],
+      },
+      filesystem: { allowWrite: ['/c/o/r/.git', '/h/.npm'] },
+    },
+    permissions: { deny: ['Bash(git push --force*)', 'Bash(gh pr merge*)', 'Bash(gh pr ready*)'] },
+  });
+  // No duplicates, and no extra domains by default.
+  const t = leadSettings({ factoryHost: 'github.com', cloneGitDir: '/g', home: '/h' });
+  assert.deepEqual(t.sandbox.network.allowedDomains, ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org']);
+});
+
+test('relaunch continues the session, and refuses after two relaunches within an hour', async () => {
+  const root = tmp();
+  const worktree = join(root, 'wt');
+  writeSettings(join(worktree, STATE_FILE), { role: 'lead', lead_id: 'lead_1', key: LEAD_KEY, tmux_session: 'af-x', status: 'building' });
+  const calls = [];
+  let alive = false;
+  const exec = async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (args[0] === 'has-session') {
+      if (!alive) throw new Error('no session');
+      return { stdout: '' };
+    }
+    return { stdout: '' };
+  };
+  const t0 = Date.parse('2026-12-13T10:00:00Z');
+
+  const first = await relaunchLead({ worktree, exec, now: t0 });
+  assert.deepEqual(first, { tmuxSession: 'af-x', relaunched: true, crashedTwice: false });
+  const starts = () => calls.filter((c) => c.args[0] === 'new-session');
+  assert.deepEqual(starts()[0].args, ['new-session', '-d', '-s', 'af-x', '-c', worktree, 'claude', '--continue', '--permission-mode', 'auto']);
+  assert.deepEqual(readSettings(join(worktree, STATE_FILE)).data.relaunches, ['2026-12-13T10:00:00.000Z']);
+
+  // A session that is still running is left alone.
+  alive = true;
+  assert.deepEqual(await relaunchLead({ worktree, exec, now: t0 + 60_000 }), { tmuxSession: 'af-x', relaunched: false, crashedTwice: false });
+  assert.equal(starts().length, 1);
+  alive = false;
+
+  // Second crash within the hour: nothing starts.
+  const second = await relaunchLead({ worktree, exec, now: t0 + 30 * 60_000 });
+  assert.deepEqual(second, { tmuxSession: 'af-x', relaunched: false, crashedTwice: true });
+  assert.equal(starts().length, 1);
+  assert.equal(readSettings(join(worktree, STATE_FILE)).data.relaunches.length, 2);
+  // The rest of the lead file is kept.
+  assert.equal(readSettings(join(worktree, STATE_FILE)).data.key, LEAD_KEY);
+
+  // Much later, a relaunch is allowed again.
+  const later = await relaunchLead({ worktree, exec, now: t0 + 3 * 3600_000 });
+  assert.equal(later.relaunched, true);
+  assert.equal(starts().length, 2);
+});
+
+test('the CLI exits 1 with a message on bad input', async () => {
+  const s = await setup();
+  try {
+    const script = join(PLUGIN_ROOT, 'scripts', 'launch-lead.mjs');
+    const r = await run(process.execPath, [script, s.orchestratorDir, 'card_1', 'Bad Name!'], {
+      cwd: s.root,
+      env: { ...process.env, CLAUDE_PLUGIN_DATA: s.dataDir },
+    });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /feature/);
+    assert.equal(r.stdout, '');
+    const usage = await run(process.execPath, [script], { cwd: s.root, env: process.env });
+    assert.equal(usage.status, 1);
+    assert.match(usage.stderr, /usage/i);
+  } finally {
+    await s.f.close();
+  }
+});

@@ -1,0 +1,286 @@
+// The launcher: turns a claimed card into a running lead in its own worktree and tmux session.
+//   node launch-lead.mjs <orchestratorDir> <cardId> <feature>   (reads CLAUDE_PLUGIN_DATA)
+//   node launch-lead.mjs --relaunch <worktree>
+// Prints the result as JSON on stdout (never a key). Exits 1 with a message on failure.
+//
+// Leads work in the factory's own clone (<clones_dir>/<owner>/<repo>), never the person's. Every
+// git call here runs without global or system config, and authenticates as the new lead through
+// environment config (an http.extraHeader), so no key or token is ever on a command line or in a
+// config file. The clone's own config names only the factory credential helper, for the lead's
+// later git work in its worktree.
+
+import { execFile } from 'node:child_process';
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { homedir, hostname } from 'node:os';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { STATE_FILE, loadCredentials } from './lib/agent.mjs';
+import { leadSettings } from './lib/lead-settings.mjs';
+import { FactoryError, rpc } from './lib/rpc.mjs';
+import { readSettings, writeSettings } from './lib/settings.mjs';
+
+const FEATURE = /^[a-z0-9][a-z0-9-]{0,40}$/;
+const MAX_FEATURE = 41;
+const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const DEFAULT_CLONES_DIR = '~/.agent-factory/repos';
+const FIRST_PROMPT = 'You are a factory lead. Run /agent-factory:lead.';
+const MAX_REGISTER_TRIES = 5;
+const HOUR_MS = 3600_000;
+const KEEP_RELAUNCHES = 10;
+const EXCLUDES = ['.claude/*.local.md', '.claude/settings.local.json', '.claude/worktrees/'];
+
+const execFileP = promisify(execFile);
+async function defaultExec(cmd, args, opts = {}) {
+  const { stdout } = await execFileP(cmd, args, { ...opts, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 });
+  return { stdout };
+}
+
+const fail = (message) => new Error(message);
+const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
+const expandHome = (p, home) => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p);
+
+// The environment for every git call: no global or system config, no prompts, nothing inherited
+// that could point git elsewhere. With a token, github.com requests carry it as a header.
+function gitEnv(token) {
+  const env = { ...process.env };
+  for (const k of Object.keys(env)) {
+    if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k) || /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)$/.test(k)) delete env[k];
+  }
+  env.GIT_CONFIG_GLOBAL = '/dev/null';
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  env.GIT_TERMINAL_PROMPT = '0';
+  if (token) {
+    env.GIT_CONFIG_COUNT = '1';
+    env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraHeader';
+    env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
+  }
+  return env;
+}
+
+// Atomic, mode 0600.
+function writeFileAtomic(file, text) {
+  mkdirSync(dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, text, { mode: 0o600 });
+  renameSync(tmp, file);
+}
+
+async function succeeds(promise) {
+  try {
+    await promise;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// `feature`, then `feature-2`, `feature-3`, …, each trimmed to fit Factory's 41 characters.
+function candidate(feature, n) {
+  if (n === 1) return feature;
+  const suffix = `-${n}`;
+  return `${feature.slice(0, MAX_FEATURE - suffix.length).replace(/-+$/, '')}${suffix}`;
+}
+
+// Parses `git ls-remote --symref` output: the default branch and a sha per ref.
+function parseLsRemote(stdout) {
+  const refs = new Map();
+  let head = null;
+  for (const line of stdout.split('\n')) {
+    const sym = /^ref: refs\/heads\/(\S+)\tHEAD$/.exec(line);
+    if (sym) head = sym[1];
+    const ref = /^([0-9a-f]{40,64})\t(\S+)$/.exec(line);
+    if (ref) refs.set(ref[2], ref[1]);
+  }
+  return { head, refs };
+}
+
+export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot, dataDir, exec = defaultExec, rpcImpl = rpc, home = homedir() }) {
+  if (typeof feature !== 'string' || !FEATURE.test(feature)) {
+    throw fail(`The feature must be lowercase letters, digits and dashes (at most ${MAX_FEATURE}): ${JSON.stringify(feature)}`);
+  }
+  if (!orchestratorDir || !isAbsolute(orchestratorDir)) throw fail('The orchestrator folder must be an absolute path');
+
+  // 1. Card and orchestrator.
+  const orc = readSettings(join(orchestratorDir, STATE_FILE))?.data;
+  if (orc?.role !== 'orchestrator' || !orc.orchestrator_id || !orc.key) {
+    throw fail(`No orchestrator registration in ${join(orchestratorDir, STATE_FILE)}; run /agent-factory:orchestrate`);
+  }
+  const creds = dataDir ? loadCredentials(dataDir) : null;
+  if (!creds) throw fail('No Factory credentials saved; start a Claude Code session with the plugin configured');
+  const card = await rpcImpl(creds, 'cards.get', { cardId });
+  const repo = card?.repoFullName;
+  if (typeof repo !== 'string' || !REPO.test(repo) || repo.split('/').some((p) => p === '.' || p === '..')) {
+    throw fail(`The card has no usable repository: ${JSON.stringify(repo)}`);
+  }
+  const prNumber = card.source === 'pr' && Number.isInteger(card.sourceNumber) ? card.sourceNumber : undefined;
+  const factoryUrl = typeof orc.factory_url === 'string' && orc.factory_url ? orc.factory_url : creds.factoryUrl;
+  const clonesDir = resolve(expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
+  const [owner, name] = repo.split('/');
+  const clone = join(clonesDir, owner, name);
+  const worktreeOf = (f) => join(clone, '.claude', 'worktrees', `af-${f}`);
+  const git = (args, token) => exec('git', ['-C', clone, ...args], { env: gitEnv(token) });
+
+  // 2. A free feature name: no worktree folder, no tmux session, no local branch.
+  const isFree = async (f) =>
+    !existsSync(worktreeOf(f)) &&
+    !(await succeeds(exec('tmux', ['has-session', '-t', `=af-${f}`], {}))) &&
+    !(existsSync(join(clone, '.git')) && (await succeeds(git(['show-ref', '--verify', '--quiet', `refs/heads/feat/${f}`]))));
+  let n = 0;
+  const nextFree = async () => {
+    for (n += 1; n < 100; n += 1) {
+      const f = candidate(feature, n);
+      if (await isFree(f)) return f;
+    }
+    throw fail(`No free feature name for ${feature}`);
+  };
+
+  // 3. Register. A label conflict moves on to the next free name.
+  let chosen;
+  let lead;
+  for (let tries = 1; ; tries += 1) {
+    chosen = await nextFree();
+    try {
+      lead = await rpcImpl(creds, 'leads.register', {
+        orchestrator: { orchestratorId: orc.orchestrator_id, key: orc.key },
+        cardId,
+        feature: chosen,
+        branch: `feat/${chosen}`,
+        ...(prNumber !== undefined ? { prNumber } : {}),
+        host: hostname(),
+        tmuxSession: `af-${chosen}`,
+      });
+      break;
+    } catch (e) {
+      const labelTaken = e instanceof FactoryError && e.code === 'conflict' && /label/i.test(e.message);
+      if (!labelTaken || tries >= MAX_REGISTER_TRIES) throw e;
+    }
+  }
+  const tmuxSession = `af-${chosen}`;
+  const worktree = worktreeOf(chosen);
+
+  // 4. The factory's clone, authenticated as the new lead.
+  const { token } = await rpcImpl(creds, 'github.token', { lead: { leadId: lead.leadId, key: lead.key } });
+  const remoteUrl = `https://github.com/${repo}.git`;
+  if (!existsSync(join(clone, '.git'))) {
+    mkdirSync(clone, { recursive: true });
+    await git(['init', '-q']);
+  }
+  if (await succeeds(git(['config', '--get', 'remote.origin.url']))) await git(['remote', 'set-url', 'origin', remoteUrl]);
+  else await git(['remote', 'add', 'origin', remoteUrl]);
+  await succeeds(git(['config', '--unset-all', 'credential.helper'])); // exits 5 when none is set
+  await git(['config', '--add', 'credential.helper', '']);
+  await git(['config', '--add', 'credential.helper', `!node ${shellQuote(join(pluginRoot, 'scripts', 'git-credential-factory'))} ${shellQuote(dataDir)}`]);
+
+  const patterns = ['HEAD', ...(prNumber !== undefined ? ['refs/heads/*', `refs/pull/${prNumber}/head`] : [])];
+  const remote = parseLsRemote((await git(['ls-remote', '--symref', 'origin', ...patterns], token)).stdout);
+  const defaultBranch = remote.head;
+  if (!defaultBranch) throw fail(`Cannot find the default branch of ${repo}`);
+  let branch = `feat/${chosen}`;
+  if (prNumber !== undefined) {
+    // The PR's head branch: the branch of this repo at the PR's head commit.
+    const sha = remote.refs.get(`refs/pull/${prNumber}/head`);
+    let heads = [...remote.refs].filter(([ref, s]) => ref.startsWith('refs/heads/') && s === sha).map(([ref]) => ref.slice('refs/heads/'.length));
+    if (heads.length > 1) heads = heads.filter((h) => h !== defaultBranch);
+    if (!sha || heads.length !== 1) throw fail(`Cannot find the head branch of ${repo}#${prNumber} in ${repo}`);
+    branch = heads[0];
+  }
+  await git(['fetch', '-q', '--prune', 'origin'], token);
+
+  // 5. The worktree.
+  if (prNumber !== undefined) await git(['worktree', 'add', '-q', '--track', '-b', branch, worktree, `origin/${branch}`]);
+  else await git(['worktree', 'add', '-q', '--no-track', '-b', branch, worktree, `origin/${defaultBranch}`]);
+
+  // 6. The lead's files.
+  writeSettings(join(worktree, STATE_FILE), {
+    role: 'lead',
+    factory_url: factoryUrl,
+    card_id: cardId,
+    lead_id: lead.leadId,
+    key: lead.key,
+    label: lead.label,
+    branch,
+    repo,
+    ...(prNumber !== undefined ? { pr_number: prNumber } : {}),
+    default_branch: defaultBranch,
+    plan_first: Array.isArray(card.pull?.labels) && card.pull.labels.includes('plan-first'),
+    status: 'planning',
+    tmux_session: tmuxSession,
+    orchestrator_dir: orchestratorDir,
+  });
+  let extraDomains = [];
+  try {
+    const domains = readSettings(join(worktree, '.claude', 'agent-factory.md'))?.data?.allowed_domains;
+    if (Array.isArray(domains)) extraDomains = domains.filter((d) => typeof d === 'string');
+  } catch {
+    // A malformed repo file adds no domains.
+  }
+  const settings = leadSettings({ factoryHost: new URL(factoryUrl).hostname, cloneGitDir: join(clone, '.git'), extraDomains, home });
+  writeFileAtomic(join(worktree, '.claude', 'settings.local.json'), `${JSON.stringify(settings, null, 2)}\n`);
+
+  const excludeFile = join(clone, '.git', 'info', 'exclude');
+  const exclude = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : '';
+  const missing = EXCLUDES.filter((line) => !exclude.split('\n').includes(line));
+  if (missing.length) {
+    mkdirSync(dirname(excludeFile), { recursive: true });
+    writeFileSync(excludeFile, `${exclude}${exclude && !exclude.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
+  }
+
+  const indexFile = join(orchestratorDir, '.claude', 'agent-factory', 'leads.json');
+  let index = [];
+  try {
+    const parsed = JSON.parse(readFileSync(indexFile, 'utf8'));
+    if (Array.isArray(parsed)) index = parsed.filter((p) => typeof p === 'string');
+  } catch {
+    // No index yet.
+  }
+  if (!index.includes(worktree)) writeFileAtomic(indexFile, `${JSON.stringify([...index, worktree], null, 2)}\n`);
+
+  // 7. tmux. The positional prompt after --permission-mode was checked to start the session with
+  // it as the first message (Claude Code 2.1.346, tmux 3.7c).
+  await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, 'claude', '--permission-mode', 'auto', FIRST_PROMPT], {});
+
+  return { leadId: lead.leadId, label: lead.label, worktree, tmuxSession };
+}
+
+// Restarts a lead whose tmux session is gone, continuing its last conversation. Two relaunches
+// within an hour mean it crashed twice: nothing starts, and the orchestrator blocks the card.
+export async function relaunchLead({ worktree, exec = defaultExec, now = Date.now() }) {
+  const file = join(worktree, STATE_FILE);
+  const settings = readSettings(file);
+  const data = settings?.data;
+  const tmuxSession = data?.tmux_session;
+  if (data?.role !== 'lead' || typeof tmuxSession !== 'string' || !tmuxSession) throw fail(`No lead in ${worktree}`);
+  if (await succeeds(exec('tmux', ['has-session', '-t', `=${tmuxSession}`], {}))) {
+    return { tmuxSession, relaunched: false, crashedTwice: false };
+  }
+  const past = Array.isArray(data.relaunches) ? data.relaunches.filter((t) => typeof t === 'string') : [];
+  const relaunches = [...past, new Date(now).toISOString()].slice(-KEEP_RELAUNCHES);
+  writeSettings(file, { ...data, relaunches }, settings.body);
+  const recent = relaunches.filter((t) => {
+    const age = now - Date.parse(t);
+    return age >= 0 && age < HOUR_MS;
+  });
+  if (recent.length >= 2) return { tmuxSession, relaunched: false, crashedTwice: true };
+  await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, 'claude', '--continue', '--permission-mode', 'auto'], {});
+  return { tmuxSession, relaunched: true, crashedTwice: false };
+}
+
+async function main(argv) {
+  if (argv[0] === '--relaunch' && argv.length === 2) return relaunchLead({ worktree: resolve(argv[1]) });
+  if (argv.length !== 3 || argv[0].startsWith('-')) {
+    throw fail('usage: launch-lead.mjs <orchestratorDir> <cardId> <feature> | --relaunch <worktree>');
+  }
+  const [orchestratorDir, cardId, feature] = argv;
+  const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+  return launchLead({ orchestratorDir: resolve(orchestratorDir), cardId, feature, pluginRoot, dataDir: process.env.CLAUDE_PLUGIN_DATA });
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    console.log(JSON.stringify(await main(process.argv.slice(2))));
+  } catch (e) {
+    console.error(`launch-lead: ${e?.message ?? e}`);
+    process.exit(1);
+  }
+}
