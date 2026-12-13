@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { STATE_FILE } from '../scripts/lib/agent.mjs';
 import { readSettings, writeSettings } from '../scripts/lib/settings.mjs';
 import { leadSettings } from '../scripts/lib/lead-settings.mjs';
-import { launchLead, relaunchLead } from '../scripts/launch-lead.mjs';
+import { ensureCloneTrust, launchLead, relaunchLead } from '../scripts/launch-lead.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -50,13 +50,21 @@ function makeGitHub(root) {
   return bare;
 }
 
-async function setup({ card = {}, register } = {}) {
+async function setup(opts = {}) {
+  const { card = {}, register } = opts;
+  // Trusted by default; an explicit undefined leaves trust_clones out of the orchestrator file.
+  const trustClones = 'trustClones' in opts ? opts.trustClones : true;
   const root = tmp();
   const bare = makeGitHub(root);
   const home = join(root, 'home');
   mkdirSync(home);
   const registered = [];
+  const moves = [];
   const f = await startFakeFactory({
+    'cards.move': (input) => {
+      moves.push(input);
+      return { id: input.cardId, lane: input.lane };
+    },
     'cards.get': (input) => ({
       id: input.cardId,
       teamId: 'team_1',
@@ -92,6 +100,7 @@ async function setup({ card = {}, register } = {}) {
     host: 'box',
     max_leads: 3,
     clones_dir: join(root, 'clones'),
+    ...(trustClones === undefined ? {} : { trust_clones: trustClones }),
   });
   const calls = [];
   const sessions = new Set();
@@ -116,7 +125,7 @@ async function setup({ card = {}, register } = {}) {
     return { stdout };
   };
   const clone = join(root, 'clones', 'o', 'r');
-  return { root, bare, home, f, registered, dataDir, orchestratorDir, calls, sessions, exec, clone };
+  return { root, bare, home, f, registered, moves, dataDir, orchestratorDir, calls, sessions, exec, clone };
 }
 
 const launch = (s, extra = {}) =>
@@ -395,7 +404,11 @@ test('lead settings deny force-push, merge and ready, and allow the Factory host
 test('relaunch continues the session, and refuses after two relaunches within an hour', async () => {
   const root = tmp();
   const worktree = join(root, 'wt');
-  writeSettings(join(worktree, STATE_FILE), { role: 'lead', lead_id: 'lead_1', key: LEAD_KEY, tmux_session: 'af-x', status: 'building' });
+  const orchestratorDir = join(root, 'orc');
+  writeSettings(join(orchestratorDir, STATE_FILE), { role: 'orchestrator', clones_dir: join(root, 'clones'), trust_clones: true });
+  writeSettings(join(worktree, STATE_FILE), {
+    role: 'lead', lead_id: 'lead_1', key: LEAD_KEY, card_id: 'card_1', repo: 'o/r', tmux_session: 'af-x', status: 'building', orchestrator_dir: orchestratorDir,
+  });
   const calls = [];
   let alive = false;
   const exec = async (cmd, args) => {
@@ -408,7 +421,7 @@ test('relaunch continues the session, and refuses after two relaunches within an
   };
   const t0 = Date.parse('2026-12-13T10:00:00Z');
 
-  const relaunch = (now) => relaunchLead({ worktree, pluginRoot: PLUGIN_ROOT, dataDir: '/data', exec, now });
+  const relaunch = (now) => relaunchLead({ worktree, pluginRoot: PLUGIN_ROOT, dataDir: '/data', exec, home: root, now });
   const first = await relaunch(t0);
   assert.deepEqual(first, { tmuxSession: 'af-x', relaunched: true, crashedTwice: false });
   const starts = () => calls.filter((c) => c.args[0] === 'new-session');
@@ -532,7 +545,7 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
     s.sessions.delete(tmuxSession);
     const newRoot = join(s.root, 'plugin-v2');
     const newData = join(s.root, 'data-v2');
-    const out = await relaunchLead({ worktree, pluginRoot: newRoot, dataDir: newData, exec: s.exec, now: Date.now() });
+    const out = await relaunchLead({ worktree, pluginRoot: newRoot, dataDir: newData, exec: s.exec, home: s.home, now: Date.now() });
     assert.equal(out.relaunched, true);
     const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
       .replace(/\n$/, '')
@@ -542,6 +555,120 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
     const relaunchGit = s.calls.filter((c) => c.cmd === 'git' && c.args[1] === worktree);
     assert.ok(relaunchGit.length > 0);
     for (const c of relaunchGit) assert.equal(c.opts.env?.GIT_CONFIG_GLOBAL, '/dev/null');
+  } finally {
+    await s.f.close();
+  }
+});
+
+const claudeJson = (s) => join(s.home, '.claude.json');
+const tmuxStarted = (s) => s.calls.some((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
+const TRUST_REASON = (clone) => `trust needed: run claude once in ${clone} and accept, then reply on the card`;
+
+test('trust_clones true trusts the clone in ~/.claude.json, keeping every other key and the mode', async () => {
+  const s = await setup({ trustClones: true });
+  try {
+    const before = { numStartups: 7, theme: 'dark', projects: { '/home/me/app': { hasTrustDialogAccepted: true, allowedTools: ['x'] } } };
+    writeFileSync(claudeJson(s), JSON.stringify(before), { mode: 0o640 });
+    chmodSync(claudeJson(s), 0o640);
+    await launch(s);
+    const after = JSON.parse(readFileSync(claudeJson(s), 'utf8'));
+    assert.deepEqual(after, { ...before, projects: { ...before.projects, [s.clone]: { hasTrustDialogAccepted: true } } });
+    assert.equal(statSync(claudeJson(s)).mode & 0o777, 0o640);
+    // Only the clone's own path, which is inside clones_dir.
+    const added = Object.keys(after.projects).filter((k) => !(k in before.projects));
+    assert.deepEqual(added, [s.clone]);
+    assert.ok(added[0].startsWith(join(s.root, 'clones') + '/'));
+    assert.ok(tmuxStarted(s));
+    assert.deepEqual(s.moves, []);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('trust_clones true creates ~/.claude.json when missing', async () => {
+  const s = await setup({ trustClones: true });
+  try {
+    await launch(s);
+    assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), { projects: { [s.clone]: { hasTrustDialogAccepted: true } } });
+    assert.equal(statSync(claudeJson(s)).mode & 0o777, 0o600);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('ensureCloneTrust refuses a path outside clones_dir', () => {
+  const home = tmp();
+  assert.throws(() => ensureCloneTrust({ home, clone: '/elsewhere/o/r', clonesDir: join(home, 'clones'), grant: true }), /not inside/);
+  assert.throws(() => ensureCloneTrust({ home, clone: join(home, 'clones'), clonesDir: join(home, 'clones'), grant: true }), /not inside/);
+  assert.throws(() => ensureCloneTrust({ home, clone: join(home, 'clones-evil', 'o', 'r'), clonesDir: join(home, 'clones'), grant: true }), /not inside/);
+  assert.equal(existsSync(join(home, '.claude.json')), false);
+});
+
+for (const [label, trustClones] of [['false', false], ['missing', undefined]]) {
+  test(`trust_clones ${label} and an untrusted clone: the card is blocked and tmux never starts`, async () => {
+    const s = await setup({ trustClones });
+    try {
+      writeFileSync(claudeJson(s), JSON.stringify({ theme: 'dark' }));
+      await assert.rejects(launch(s), (e) => e.message.startsWith(TRUST_REASON(s.clone)));
+      assert.deepEqual(s.moves, [{ agent: { leadId: 'lead_1', key: LEAD_KEY }, cardId: 'card_1', lane: 'blocked', reason: TRUST_REASON(s.clone) }]);
+      assert.equal(tmuxStarted(s), false);
+      assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), { theme: 'dark' });
+      // The lead is ready for a later relaunch: worktree and lead file exist.
+      assert.ok(existsSync(join(s.clone, '.claude', 'worktrees', 'af-csv-export', STATE_FILE)));
+    } finally {
+      await s.f.close();
+    }
+  });
+}
+
+test('trust_clones false and an already-trusted clone: launches', async () => {
+  const s = await setup({ trustClones: false });
+  try {
+    const before = { projects: { [s.clone]: { hasTrustDialogAccepted: true } } };
+    writeFileSync(claudeJson(s), JSON.stringify(before));
+    await launch(s);
+    assert.ok(tmuxStarted(s));
+    assert.deepEqual(s.moves, []);
+    assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), before);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('an unparsable ~/.claude.json is left untouched and counts as untrusted', async () => {
+  const s = await setup({ trustClones: true });
+  try {
+    writeFileSync(claudeJson(s), '{ not json');
+    await assert.rejects(launch(s), (e) => e.message.startsWith(TRUST_REASON(s.clone)));
+    assert.equal(readFileSync(claudeJson(s), 'utf8'), '{ not json');
+    assert.equal(tmuxStarted(s), false);
+    assert.equal(s.moves.length, 1);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('relaunch applies the same trust check', async () => {
+  const s = await setup({ trustClones: false });
+  try {
+    writeFileSync(claudeJson(s), JSON.stringify({ projects: { [s.clone]: { hasTrustDialogAccepted: true } } }));
+    const { worktree, tmuxSession } = await launch(s);
+    s.sessions.delete(tmuxSession);
+    // The person withdrew trust: relaunch blocks the card and starts nothing.
+    writeFileSync(claudeJson(s), JSON.stringify({ projects: {} }));
+    const starts = () => s.calls.filter((c) => c.cmd === 'tmux' && c.args[0] === 'new-session').length;
+    await assert.rejects(
+      relaunchLead({ worktree, pluginRoot: PLUGIN_ROOT, dataDir: s.dataDir, exec: s.exec, home: s.home }),
+      (e) => e.message.startsWith(TRUST_REASON(s.clone)),
+    );
+    assert.equal(starts(), 1);
+    assert.deepEqual(s.moves, [{ agent: { leadId: 'lead_1', key: LEAD_KEY }, cardId: 'card_1', lane: 'blocked', reason: TRUST_REASON(s.clone) }]);
+    assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), { projects: {} });
+    // Trusted again: relaunch starts it.
+    writeFileSync(claudeJson(s), JSON.stringify({ projects: { [s.clone]: { hasTrustDialogAccepted: true } } }));
+    const out = await relaunchLead({ worktree, pluginRoot: PLUGIN_ROOT, dataDir: s.dataDir, exec: s.exec, home: s.home });
+    assert.equal(out.relaunched, true);
+    assert.equal(starts(), 2);
   } finally {
     await s.f.close();
   }

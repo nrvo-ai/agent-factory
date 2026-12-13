@@ -10,9 +10,10 @@
 // later git work in its worktree.
 
 import { execFile } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { STATE_FILE, loadCredentials } from './lib/agent.mjs';
@@ -42,6 +43,9 @@ async function defaultExec(cmd, args, opts = {}) {
 }
 
 const fail = (message) => new Error(message);
+// A failure that blocks the card with this reason, and exits with it as the message.
+const blocking = (reason) => Object.assign(new Error(reason), { blockReason: reason });
+const trustNeeded = (clone) => blocking(`trust needed: run claude once in ${clone} and accept, then reply on the card`);
 const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const expandHome = (p, home) => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p);
 
@@ -80,6 +84,48 @@ async function configureClone(git, pluginRoot, dataDir) {
   await succeeds(git(['config', '--unset-all', 'credential.helper'])); // exits 5 when none is set
   await git(['config', '--add', 'credential.helper', '']);
   await git(['config', '--add', 'credential.helper', `!node ${shellQuote(join(pluginRoot, 'scripts', 'git-credential-factory'))} ${shellQuote(dataDir)}`]);
+}
+
+// Claude Code's trust for the factory clone (its worktrees inherit it), in <home>/.claude.json.
+// Returns whether the clone is trusted. With `grant`, an untrusted clone is trusted first:
+// a read-modify-write that keeps every other key and the file's mode, written atomically.
+// Only ever the clone's own path, which must be inside clones_dir. A file that doesn't parse
+// is left alone and counts as untrusted.
+export function ensureCloneTrust({ home, clone, clonesDir, grant }) {
+  const root = resolve(clonesDir);
+  const path = resolve(clone);
+  if (!path.startsWith(root + sep)) throw fail(`Refusing to trust ${path}: not inside ${root}`);
+  const file = join(home, '.claude.json');
+  let config = {};
+  let mode = 0o600;
+  if (existsSync(file)) {
+    try {
+      config = JSON.parse(readFileSync(file, 'utf8'));
+      mode = statSync(file).mode & 0o777;
+    } catch {
+      return false;
+    }
+    if (!config || typeof config !== 'object' || Array.isArray(config)) return false;
+  }
+  const projects = config.projects && typeof config.projects === 'object' && !Array.isArray(config.projects) ? config.projects : null;
+  if (projects?.[path]?.hasTrustDialogAccepted === true) return true;
+  if (!grant) return false;
+  if (config.projects !== undefined && !projects) return false;
+  const entry = projects?.[path] && typeof projects[path] === 'object' ? projects[path] : {};
+  const next = { ...config, projects: { ...(projects ?? {}), [path]: { ...entry, hasTrustDialogAccepted: true } } };
+  const tmp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(next, null, 2), { mode, flag: 'wx' });
+    renameSync(tmp, file);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Nothing to clean up.
+    }
+    throw e;
+  }
+  return true;
 }
 
 async function succeeds(promise) {
@@ -262,16 +308,18 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
 
     // 7. tmux. The positional prompt after --permission-mode was checked to start the session with
     // it as the first message (Claude Code 2.1.346, tmux 3.7c).
+    step = 'checking the clone is trusted';
+    if (!ensureCloneTrust({ home, clone, clonesDir, grant: orc.trust_clones === true })) throw trustNeeded(clone);
     step = 'starting tmux';
     await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...LEAD_ENV, 'claude', '--permission-mode', 'auto', FIRST_PROMPT], {});
   } catch (e) {
-    const reason = `launch failed: ${step}`;
+    const reason = e?.blockReason ?? `launch failed: ${step}`;
     try {
       await rpcImpl(creds, 'cards.move', { agent: { leadId: lead.leadId, key: lead.key }, cardId, lane: 'blocked', reason });
     } catch (moveError) {
-      throw fail(`${e?.message ?? e} (${reason}; could not block the card either: ${moveError?.code ?? 'error'})`);
+      throw fail(e?.blockReason ? `${reason} (could not block the card: ${moveError?.code ?? 'error'})` : `${e?.message ?? e} (${reason}; could not block the card either: ${moveError?.code ?? 'error'})`);
     }
-    throw fail(`${e?.message ?? e} (${reason}; the card is now blocked)`);
+    throw fail(e?.blockReason ? `${reason} (the card is now blocked)` : `${e?.message ?? e} (${reason}; the card is now blocked)`);
   }
 
   return { leadId: lead.leadId, label: lead.label, worktree, tmuxSession };
@@ -279,7 +327,7 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
 
 // Restarts a lead whose tmux session is gone, continuing its last conversation. Two relaunches
 // within an hour mean it crashed twice: nothing starts, and the orchestrator blocks the card.
-export async function relaunchLead({ worktree, pluginRoot, dataDir, exec = defaultExec, now = Date.now() }) {
+export async function relaunchLead({ worktree, pluginRoot, dataDir, exec = defaultExec, rpcImpl = rpc, home = homedir(), now = Date.now() }) {
   const file = join(worktree, STATE_FILE);
   const settings = readSettings(file);
   const data = settings?.data;
@@ -287,6 +335,22 @@ export async function relaunchLead({ worktree, pluginRoot, dataDir, exec = defau
   if (data?.role !== 'lead' || typeof tmuxSession !== 'string' || !tmuxSession) throw fail(`No lead in ${worktree}`);
   if (await succeeds(exec('tmux', ['has-session', '-t', `=${tmuxSession}`], {}))) {
     return { tmuxSession, relaunched: false, crashedTwice: false };
+  }
+  // The same trust check as a launch; an untrusted clone blocks the card and starts nothing.
+  const orc = data.orchestrator_dir ? readSettings(join(String(data.orchestrator_dir), STATE_FILE))?.data : null;
+  const clonesDir = resolve(expandHome(String(orc?.clones_dir ?? DEFAULT_CLONES_DIR), home));
+  if (typeof data.repo !== 'string' || !REPO.test(data.repo)) throw fail(`The lead in ${worktree} has no usable repo`);
+  const clone = join(clonesDir, ...data.repo.split('/'));
+  if (!ensureCloneTrust({ home, clone, clonesDir, grant: orc?.trust_clones === true })) {
+    const err = trustNeeded(clone);
+    const creds = dataDir ? loadCredentials(dataDir) : null;
+    try {
+      if (!creds) throw new FactoryError('unauthenticated', 'no credentials');
+      await rpcImpl(creds, 'cards.move', { agent: { leadId: data.lead_id, key: data.key }, cardId: data.card_id, lane: 'blocked', reason: err.blockReason });
+    } catch (moveError) {
+      throw fail(`${err.message} (could not block the card: ${moveError?.code ?? 'error'})`);
+    }
+    throw fail(`${err.message} (the card is now blocked)`);
   }
   const past = Array.isArray(data.relaunches) ? data.relaunches.filter((t) => typeof t === 'string') : [];
   const relaunches = [...past, new Date(now).toISOString()].slice(-KEEP_RELAUNCHES);
