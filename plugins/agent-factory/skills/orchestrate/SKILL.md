@@ -40,12 +40,14 @@ shell state does not carry over between Bash calls.
 
 The plugin's commands, exactly:
 
-- Launch a lead: `CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/scripts/launch-lead.mjs" <ORC> <cardId> <feature>`
-- Relaunch a lead: `CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/scripts/launch-lead.mjs" --relaunch --nudge <ORC> <leadDir>`
-  (`--nudge` types a resume prompt into the restarted session)
+- Launch a lead: `node "${CLAUDE_PLUGIN_ROOT}/scripts/launch-lead.mjs" --data-dir "${CLAUDE_PLUGIN_DATA}" <ORC> <cardId> <feature>`
+- Relaunch a lead: `node "${CLAUDE_PLUGIN_ROOT}/scripts/launch-lead.mjs" --data-dir "${CLAUDE_PLUGIN_DATA}" --relaunch <ORC> <leadDir>`
 - List leads: `node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" <ORC> "${CLAUDE_PLUGIN_DATA}"` (add
   `--prune` during reconcile). One line per lead:
-  `<feature>  <lane>  tmux:<alive|gone>  seen:<age>  <leadDir>`, or `No leads.`
+  `<feature>  <lane>  lead:<state>  tmux:<alive|gone>  seen:<age>  <leadDir>`, or `No leads.`
+  `lead:` is the lead's own state on Factory: `active`, `parked` (its PR was closed), `retired`
+  (a person removed it, or it left after its merge; the card may have a new lead) or `?`.
+  Judge a lead by this, never by its card's lane.
 
 **Running leads** are the status lines with `tmux:alive`. Never start a lead when that count is at
 `max_leads`.
@@ -56,7 +58,9 @@ The plugin's commands, exactly:
 
 Run `command -v tmux git gh node` and `node --version` (22.21 or later in the 22 line, or 24.5 or
 later: the leads' helpers need Node's `--use-env-proxy`). On Linux also
-`command -v bwrap socat` (the leads' sandbox needs them). Check the saved Factory credentials exist
+`command -v bwrap socat` (the leads' sandbox needs them) and `bwrap --ro-bind / / true`: on Ubuntu
+24.04 and later, AppArmor can forbid it (`setting up uid map: Permission denied`); then the leads'
+sandbox can't start, so report it with the README's fix. Check the saved Factory credentials exist
 without reading them: `test -s "${CLAUDE_PLUGIN_DATA}/credentials.json" && echo ok`. Then call the
 Factory tool `me_get`.
 
@@ -96,9 +100,11 @@ If `STATE` has no `trust_clones`, ask the person exactly once:
 > Let the factory mark its own clones as trusted? Each lead runs in a new folder under the
 > factory's clones folder (default `~/.agent-factory/repos`). Yes: the launcher marks each new
 > lead folder as trusted in Claude Code's config, only for those folders. No: every new lead stops
-> at "trust needed" until you run `claude` once in its folder and accept.
+> at "trust needed" until you run `claude` once in its folder, accept, then `/exit`.
 
-Save the answer as `trust_clones: true` or `false`. Keep a saved answer; never ask again.
+Offer exactly two options, "Yes" and "No", side by side: recommend neither, and don't label either
+one "Recommended". The choice is the person's. Save the answer as `trust_clones: true` or `false`.
+Keep a saved answer; never ask again.
 
 ### 6. Write the state file
 
@@ -118,25 +124,56 @@ trust_clones: <true|false>
 <saved notes, if any>
 ```
 
-Leave out `stopped_at` even if it was there: running this skill resumes the factory after
-`/agent-factory:stop`. Then run `chmod 600 <ORC>/.claude/agent-factory.local.md`.
+Keep `allow_rules: declined` if it was there (step 7). Leave out `stopped_at` even if it was
+there: running this skill resumes the factory after `/agent-factory:stop`. Then run
+`chmod 600 <ORC>/.claude/agent-factory.local.md`.
 
 If `ORC` is a git repo, keep the file out of git: when
 `git -C <ORC> check-ignore -q .claude/agent-factory.local.md` fails, append the two lines
 `.claude/*.local.md` and `.claude/agent-factory/` to the file `git -C <ORC> rev-parse --git-path info/exclude`
 prints.
 
-### 7. Reconcile
+### 7. Offer allow rules for the plugin's own commands
+
+The commands above, run from this session, each ask the person for permission unless an allow
+rule covers them; an orchestrator woken at night would wait for an answer. Skip this step when
+`STATE` has `allow_rules: declined`, or when `<ORC>/.claude/settings.local.json` already holds
+every rule below. Otherwise show the person the missing rules exactly, with the paths filled in
+(write `${CLAUDE_PLUGIN_ROOT}`, `${CLAUDE_PLUGIN_DATA}` and `<ORC>` as their literal values):
+
+```
+Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/launch-lead.mjs" --data-dir "${CLAUDE_PLUGIN_DATA}" *)
+Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" <ORC> "${CLAUDE_PLUGIN_DATA}")
+Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" <ORC> "${CLAUDE_PLUGIN_DATA}" --prune)
+Bash(node "${CLAUDE_PLUGIN_ROOT}/scripts/stop.mjs" <ORC>)
+Bash(git -C <ORC> check-ignore -q .claude/agent-factory.local.md)
+Bash(git -C <ORC> rev-parse --git-path info/exclude)
+Bash(tmux has-session -t *)
+Bash(chmod 600 <ORC>/.claude/agent-factory.local.md)
+mcp__plugin_agent-factory_factory__*
+```
+
+Say what they allow: starting, restarting and listing this factory's leads, stopping them, the
+two git checks on this folder, asking tmux whether a session exists, and every Factory tool (as
+the person). Then ask whether to add them to `<ORC>/.claude/settings.local.json`, which applies to
+sessions in this folder only. Offer "Add them" and "Don't add them", recommending neither.
+
+- Add: read the file if it exists, add each missing rule to `permissions.allow` (create the keys
+  when absent), keep every other key and rule as it is, and write it back as JSON with the Write
+  tool. Never remove or reorder anything. If the file isn't valid JSON, change nothing and tell
+  the person.
+- Don't add: save `allow_rules: declined` in `STATE` and never ask again.
+
+### 8. Reconcile
 
 Run the reconcile below once.
 
-### 8. Make sure the monitor is listening
+### 9. The monitor
 
-The `factory-inbox` monitor reads `STATE` only when the session starts. If `STATE` did not exist
-when this session started, or you registered again in step 4, tell the person to run
-`/reload-plugins` now so the monitor picks up the registration. Otherwise it is already running.
+The `factory-inbox` monitor reads `STATE` and the saved credentials again every few seconds, so
+it picks up a first or a new registration on its own, within about 10 seconds. Nothing to do.
 
-### 9. Report and go idle
+### 10. Report and go idle
 
 Tell the person, in a few lines: the team, the orchestrator id, `max_leads`, and the status lines.
 Then end your turn.
@@ -149,11 +186,18 @@ Monitor events arrive as `Monitor event: <line> · Factory inbox`. Read `STATE` 
   Call `inbox_wait { agent: ME }` with no `waitSec`. It returns every message waiting for you;
   handle each one as below, and `inbox_ack { agent: ME, messageId }` it when handled. A message you
   don't ack comes back.
-- `factory: reconcile tick`: run the reconcile.
+- `factory: reconcile tick`: run the reconcile. The monitor prints it only when something needs
+  doing: a lead to restart, a waiting request with a free slot, or a stranded card.
+- `factory: orchestrator replaced or retired; run /agent-factory:orchestrate`: your key no longer
+  works, because another session registered as the team's orchestrator (or a person retired this
+  one). Tell the person in two lines; running `/agent-factory:orchestrate` here registers again and
+  retires the other. Don't run it yourself. The monitor stays quiet until `STATE` changes.
 - `factory: cannot reach Factory (<code>), retrying`: the monitor keeps retrying on its own. Tell
   the person in one line. With `unauthenticated` or `forbidden`, the saved token is wrong or was
   revoked: they set a new one in `/plugin` and start a new session.
-- The monitor's stream ended: tell the person to run `/reload-plugins`, or no event will wake you.
+- The monitor's stream ended: tell the person to exit this session and start it again with
+  `claude --continue` here, or no event will wake you (`/reload-plugins` does not restart a
+  running monitor).
 
 Then end your turn.
 
@@ -181,7 +225,11 @@ A person asked for work: the message's `cardId` is a card in Requested.
    the tmux session (`tmux attach -t <tmuxSession>` to watch).
    On failure it exits 1 with a message on stderr:
    - The message ends `(the card is now blocked)`: the launcher already blocked the card with the
-     reason. Tell the person.
+     reason. Tell the person, with what they can do:
+     - `trust needed: …`: run `claude` once in that folder, accept, then `/exit`. The next reconcile
+       starts the lead.
+     - `launch failed: …`: once the cause is fixed, remove the lead on the board, moving its card
+       back to requested; the factory then claims it again.
    - Otherwise no lead was registered and the card sits in starting: move it yourself,
      `cards_move { agent: ME, cardId, lane: "blocked", reason: "launch failed: <the message>" }`,
      and tell the person.
@@ -204,22 +252,28 @@ Ack it and tell the person the kind and `url`.
 
 At setup and on every `factory: reconcile tick`.
 
-1. Run status with `--prune`. It drops leads whose card is merged and whose tmux session is gone,
-   and deletes their folders.
+1. Run status with `--prune`. It drops leads whose tmux session is gone and whose card is merged,
+   or that are retired and finished their stop steps, and deletes their folders. A
+   `kept <feature> (retired …)` line is a removed lead whose work may be only in its folder: tell
+   the person the folder, once.
 2. If `STATE` has `stopped_at`, stop here: the person stopped the factory, and only
    `/agent-factory:orchestrate` resumes it. Report the status lines.
-3. **Relaunch crashed leads.** For each line with `tmux:gone` whose lane is `starting`,
-   `building`, `in_review` or `blocked`, run the relaunch command with its `<leadDir>`. It prints
-   `{ "tmuxSession", "relaunched", "crashedTwice" }`.
-   - `relaunched: true`: the lead's session continues its last conversation; `--nudge` already
-     told it to run /agent-factory:lead to resume. Nothing more to do.
+3. **Relaunch crashed leads.** For each line with `lead:active` and `tmux:gone`, run the
+   relaunch command with its `<leadDir>`. Never relaunch a `lead:parked`, `lead:retired` or
+   `lead:?` line, whatever its lane (the launcher refuses them too). It prints
+   `{ "tmuxSession", "relaunched", "crashedTwice", "fresh", "leadState" }`.
+   - `relaunched: true`: the lead's session is back, and already told to run
+     /agent-factory:lead to resume (`fresh: true`: it never had a conversation, so it starts from
+     the beginning). Nothing more to do.
    - `crashedTwice: true` (two relaunches within an hour): start nothing. (Leads stopped by
      `/agent-factory:stop` had their relaunch history cleared, so resuming them never counts.) Unless the lane is
      already `blocked`, `cards_move { agent: ME, cardId, lane: "blocked", reason: "lead crashed twice; see <host>:<leadDir>" }`,
      with `host` from `STATE` and the card id from the lead file `<leadDir>/.claude/agent-factory.local.md`
-     (`card_id`; read it with Read, and use nothing else from it).
-   - Exit 1: tell the person the message (a `trust needed` message has already blocked the card).
-   Lines in `merged`, `closed` or `?(…)` lanes are not relaunched.
+     (`card_id`; read it with Read, and use nothing else from it). The launcher tries again an
+     hour after the last restart.
+   - `relaunched: false` with a `leadState` other than `active`: nothing to do.
+   - Exit 1: tell the person the message (a `trust needed` message means the card is blocked; see
+     Launch above).
 4. **Stranded cards.** `cards_list { teamId, lanes: ["starting"] }`. A card with no `leadId`, not
    changed for more than 10 minutes (`updatedAt`), was claimed but never got its lead. If its
    `orchestratorId` is not yours, re-claim it first with `cards_claim` (a `conflict` means skip

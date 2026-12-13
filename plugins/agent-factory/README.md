@@ -23,17 +23,23 @@ The design is in [the spec](../../docs/superpowers/specs/2026-12-13-agent-factor
   calls to Factory go through the sandbox's proxy; older Node versions don't have that option.
 - **On Linux, `bubblewrap` and `socat`** for the leads' sandbox
   (`sudo apt install bubblewrap socat`, or `sudo dnf install bubblewrap socat`). macOS needs
-  nothing extra.
+  nothing extra. Check that bubblewrap may run: `bwrap --ro-bind / / true` must print nothing and
+  succeed. On Ubuntu 24.04 and later, AppArmor blocks unprivileged user namespaces by default, and
+  it fails with `setting up uid map: Permission denied`; allow it for `bwrap` with an AppArmor
+  profile (Ubuntu's documentation on restricted unprivileged user namespaces shows how), or the
+  leads' sandbox can't start.
 - **A Factory account** and a **personal access token** from it (Factory's account screen, or the
   `tokens.create` op).
 - **The Factory GitHub App installed** on the repos the factory works on, and claimed by your
   Factory team. The App needs **Organization permission Members: read**: Factory checks it when
   you claim an install on an organization account.
-- **Branch protection on every repo the factory works on (required).** Protect the default branch
-  so a merge needs at least one approving review from a person. The App's token is able to merge,
-  and a lead can call GitHub's API directly, so the plugin's own refusals (deny rules, the
-  `gh-factory` wrapper) are only a second line. Branch protection is the real guarantee that no
-  agent merges.
+- **Branch protection on every repo the factory works on (required).** On the default branch,
+  turn on **Require a pull request before merging** with at least one required approval (in a
+  ruleset or a classic branch protection rule), and don't put the Factory App on the bypass list.
+  A lead's pull request is opened by the App, so its approval has to come from a person. The App's
+  token is able to merge, and a lead can call GitHub's API directly, so the plugin's own refusals
+  (deny rules, the `gh-factory` wrapper) are only a second line. Branch protection is the real
+  guarantee that no agent merges.
 
 Linux and macOS only. Windows is not supported.
 
@@ -83,38 +89,52 @@ any new folder. Nobody watches a lead's tmux session, so something has to answer
   (`~/.claude.json`, or `$CLAUDE_CONFIG_DIR`). It does this only for folders inside the factory's
   clones folder, and changes nothing else in that file.
 - **No:** nothing is trusted for you. **Every new lead folder must then be trusted by hand.** Each
-  new lead blocks its card with `trust needed: run claude once in <folder> and accept, then reply
-  on the card`. You run `claude` once in that folder, accept and exit. The orchestrator's next
-  reconcile (within 30 minutes) starts the lead. This happens for every lead, because every lead
-  gets a new folder.
-
-  Known issue: that restart uses `claude --continue`, which exits at once in a folder that has no
-  conversation yet ("No conversation found to continue"), so the lead doesn't start and the card
-  ends up blocked with "lead crashed twice". Until this is fixed, the "No" answer only works for
-  leads that already ran once.
+  new lead blocks its card with ``trust needed: run `claude` once in <folder>, accept, then
+  /exit``. Do exactly that. Within 30 minutes the orchestrator notices the folder is trusted and
+  starts the lead, which moves its card out of blocked. This happens for every lead, because every
+  lead gets a new folder. Your own `claude` in a lead folder never acts as the lead: only the
+  launcher's session does.
 
 The answer is saved as `trust_clones` in the state file. To change it, edit that line.
 
-**First run in a folder.** The monitor reads the state file only when the session starts. After
-the first `/agent-factory:orchestrate` in a folder, exit the session and start it again with
-`claude --continue`, so the monitor starts listening. In Claude Code 2.1.346, `/reload-plugins`
-does not restart a monitor that is already running (see [the smoke test](../../docs/smoke-test.md)).
-Later runs in the same folder need nothing.
+**Allow rules.** The orchestrator runs the plugin's own scripts and a few git and tmux checks
+from its session, and Claude Code asks you about each one unless an allow rule covers it. The
+first time, `/agent-factory:orchestrate` shows the exact rules (the plugin's scripts with their
+paths filled in, `git -C <folder> check-ignore`, `tmux has-session`, the Factory tools) and asks
+before adding them to `<orchestrator folder>/.claude/settings.local.json`. It merges them in and
+changes nothing else there. Say no, and it won't ask again (`allow_rules: declined` in the state
+file); you'll then answer prompts yourself.
+
+**The monitor.** The plugin's monitor re-reads the state file and credentials every few seconds,
+so a first registration, or registering again, needs no restart. If it says
+`orchestrator replaced or retired`, another session registered as your team's orchestrator: run
+`/agent-factory:orchestrate` in the session you want to keep. If the session reports that the
+monitor stopped, exit and start it again with `claude --continue` in the same folder
+(`/reload-plugins` doesn't restart a running monitor).
 
 After that the session idles. When someone writes `@agent` on an issue in a repo with the App, or
 creates a card on the board, Factory queues a `new_request`. The monitor wakes the orchestrator,
 which claims the card, picks a feature name from the title and starts a lead. Up to `max_leads`
-leads run at once (default 3; edit `max_leads` in the state file). Every 30 minutes the
-orchestrator reconciles: it relaunches crashed leads, picks up cards stranded mid-launch, takes
-waiting requests and removes the folders of merged leads.
+leads run at once (default 3; edit `max_leads` in the state file). Every 30 minutes the monitor
+checks, without the model, whether anything needs the orchestrator: a lead whose session died, a
+waiting request with a free slot, or a card stranded mid-launch. Only then does it wake the
+orchestrator to reconcile: relaunch the lead, take the request or launch the stranded card, and
+remove the folders of merged leads and of removed leads that finished stopping. An idle factory
+spends no turns.
+
+**When a launch fails.** The card is blocked with `launch failed: <step>` and the reason is in the
+orchestrator's session. Fix the cause, then remove the lead on the Factory board, moving the card
+back to requested: the factory claims it again and starts a new lead.
 
 Watch a lead with `tmux attach -t af-<feature>`, and detach with `Ctrl-b d`. Don't type into it;
 talk to the lead on its pull request.
 
 ### Status and stop
 
-- `/agent-factory:status` lists this machine's leads: feature, card lane, whether the tmux session
-  is alive, the last heartbeat and the lead's folder. It changes nothing.
+- `/agent-factory:status` lists this machine's leads: feature, card lane, the lead's own state
+  (`active`, `parked` after its PR closed, `retired` after a person removed it or it left after its
+  merge), whether the tmux session is alive, the last heartbeat and the lead's folder. It changes
+  nothing.
 - `/agent-factory:stop` stops every lead on this machine. Each lead commits its work in progress,
   pushes it, comments on its PR and exits. The cards stay in their lanes, and the orchestrator
   relaunches nothing and takes no new cards. Run `/agent-factory:orchestrate` again to resume
@@ -141,6 +161,7 @@ uses your own clones.
 | `<orchestrator folder>/.claude/agent-factory.local.md` | The orchestrator's state, including its Factory key. |
 | `<orchestrator folder>/.claude/agent-factory/leads.json` | The list of leads the orchestrator started. |
 | `<plugin data>/credentials.json` | Your Factory URL and token, copied from the plugin options. |
+| `<plugin data>/leads/<leadId>.settings.json` | Each lead's sandbox and deny rules, written by the launcher and passed to the lead's `claude` with `--settings`. |
 
 tmux sessions are named `af-<feature>`, branches `feat/<feature>` and the PR labels
 `lead:<feature>`.
@@ -149,8 +170,10 @@ tmux sessions are named `af-<feature>`, branches `feat/<feature>` and the PR lab
 
 Leads run unattended, in Claude Code's **auto mode** with the **sandbox** on. Their shell commands
 can write only their own clone and the npm cache, and can reach only GitHub, npm, your Factory
-and the repo file's `allowed_domains`. Docker commands are excluded from the sandbox, because
-Docker can't run inside it.
+and the repo file's `allowed_domains`, through the sandbox's proxy. The sandbox and deny rules
+come from a settings file the launcher keeps outside the lead's folder and passes with
+`--settings`, which ranks above the folder's own settings files. Docker commands run outside the
+sandbox only in repos whose repo file sets `docker: true` (Docker can't run inside it).
 
 Your own credentials are kept away from leads:
 
@@ -165,9 +188,11 @@ Your own credentials are kept away from leads:
   plugin's, which hands out a one-hour token scoped to that repo. Every `gh` call goes through
   the plugin's `gh-factory` wrapper with the same token. Commits are made as
   `agent-factory[bot]`.
-- **Never allowed.** Force-pushing, `gh pr merge` and `gh pr ready` are deny rules. `gh-factory`
-  also refuses merges and marking a PR ready, through `gh pr` and through the API. A person always
-  merges, and branch protection (above) enforces it.
+- **Never allowed.** Deny rules refuse `gh pr merge`, `gh pr ready` and force-pushes typed as
+  `git push` with `--force`, `--force-with-lease`, `-f` or a `+refspec`. They match command text,
+  so another spelling (`git -C <dir> push -f`, an alias) gets past them. `gh-factory` also refuses
+  merges and marking a PR ready, through `gh pr` and through the API. None of this is the
+  guarantee: a person always merges, and branch protection (above) enforces it.
 - **No secrets on command lines.** Agent keys, your Factory token and GitHub tokens never go on a
   command line, into git, into PR text or into logs. Scripts read them from files, and the model
   passes keys only as Factory tool arguments.
@@ -184,6 +209,13 @@ limits:
   factory only on a machine where you accept this.
 - The Edit, Write and Read tools, MCP calls, hooks and monitors aren't sandboxed. Claude Code's own
   permission checks govern them.
+- Settings lists merge across files. `--settings` fixes the sandbox switch and the deny rules,
+  but a lead that edits its own `.claude/settings.local.json` could add allowed domains or write
+  paths to its sandbox at its next start.
+- **Docker, when the repo file turns it on, runs outside the sandbox.** A Docker command (and any
+  container it starts with a bind mount) can read and write your files, including the
+  credentials the sandbox hides. Turn `docker: true` on only for repos whose contributors you
+  trust as much as yourself.
 - The launcher checks lead folders for planted symlinks before it writes, but a small
   check-then-use window remains: Node has no `openat` or `renameat`.
 - If "Yes" to the trust question, the launcher rewrites Claude Code's `~/.claude.json` atomically,
@@ -206,11 +238,34 @@ From the Factory side:
 
 From the plugin side:
 
-- After the first `/agent-factory:orchestrate` in a folder, restart the session (above).
-- With "No" to the trust question, a lead whose folder you trusted by hand doesn't start (above).
 - Leads survive the orchestrator restarting. After a reboot, run `/agent-factory:orchestrate` in
   the same folder, and its reconcile relaunches the leads with `claude --continue`. A lead that
-  crashes twice within an hour blocks its card instead.
+  crashes twice within an hour blocks its card instead; it is tried again an hour after its last
+  restart.
+- **pnpm and yarn caches.** A lead's sandbox can write only its clone and npm's cache
+  (`~/.npm`). pnpm's store and yarn's cache live elsewhere (for example `~/.local/share/pnpm` and
+  `~/.cache/yarn`), so their installs fail in a lead. Point them inside the repo in the repo's own
+  config (pnpm's `store-dir`, yarn's `cacheFolder`) and git-ignore that folder.
+
+## Verify before relying on it
+
+These were not checked end to end on a real lead; the smoke test's Part 2 (a dev GitHub App and
+a scratch repo) covers them. Check them before you rely on the factory:
+
+- **The helpers through the sandbox.** The credential helper and `gh-factory` read
+  `<plugin data>/credentials.json` and the lead's state file, and reach Factory through the
+  sandbox's proxy. Tests prove the proxy path with a local proxy; that the sandbox lets them read
+  those files and reach Factory is unverified.
+- **Writes the sandbox or Claude Code may refuse.** A lead writes its state file in `.claude/`,
+  its plan and PR-body files in `.git/agent-factory/`, and pushes without `-u`. Claude Code treats
+  `.git` and `.claude` as protected paths; whether a write there is allowed, refused or asked
+  about in auto mode is unverified.
+- **Auto mode with nobody watching.** When auto mode can't decide on an action it may fall back
+  to asking, and nobody answers a lead's tmux session. The lead's skill tells it to block the card
+  instead of waiting, but a prompt that appears anyway stalls the lead until you attach to it.
+- **Auto mode on your plan.** Leads start with `--permission-mode auto`. If your Claude plan or
+  organization doesn't offer auto mode, the lead starts in another mode and stops at its first
+  permission prompt.
 
 ## Developing the plugin
 

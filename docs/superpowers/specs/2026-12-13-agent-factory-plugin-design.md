@@ -505,6 +505,34 @@ updated for the lead layout (R16); the rest is recorded here.
   `leads/` folder.
 - **Silent monitor:** in a non-factory session the monitor stays alive and prints nothing, rather
   than exiting.
+- **Final review fixes (R22, R23).** These replace the matching text above:
+  - The helpers (`git-credential-factory`, `gh-factory`) run Node with `--use-env-proxy`, because
+    a lead's sandbox lets traffic out only through its proxy. The plugin needs Node 22.21+ or
+    24.5+.
+  - Leads are judged by their own state on Factory (`cards.get` → `lead: { id, state }`), never
+    by the card's lane. `status.mjs` prints `lead:<active|parked|retired|?>`; relaunch restarts
+    only the card's own active lead; `--prune` also removes retired leads that finished their
+    stop steps.
+  - The monitor decides without the model whether a reconcile is needed (an active lead with no
+    tmux session, a waiting request below `max_leads`, a card stranded in starting for over 10
+    minutes) and prints `factory: reconcile tick` only then.
+  - The monitor re-reads the state file and credentials every turn, so `/reload-plugins` or a
+    restart is never needed after registering. A dead orchestrator key prints
+    `factory: orchestrator replaced or retired; run /agent-factory:orchestrate` once.
+  - The lead's pane sets `AGENT_FACTORY_LEAD=1`; the monitor, the stop gate and the lead skill act
+    as a lead only with it. The trust block reason is ``trust needed: run `claude` once in
+    <folder>, accept, then /exit``; the lead moves a `trust needed` or `launch failed` card back
+    when it starts.
+  - Relaunch passes the resume prompt as `claude --continue`'s positional argument (no
+    `--nudge`, no `send-keys`); with no conversation it starts afresh with the first prompt, which
+    isn't a crash. Only real relaunches are recorded.
+  - The lead's settings also go to `<plugin data>/leads/<leadId>.settings.json`, passed with
+    `--settings`. Lead clones set `push.autoSetupRemote` and the branch's upstream.
+  - Docker is in `excludedCommands` only when the repo file sets `docker: true`.
+  - The stop gate's loop guard also moves the card to blocked (`stopped with unreviewed commits`).
+  - `/agent-factory:orchestrate` offers allow rules for the plugin's own commands and writes them
+    to `<orchestrator folder>/.claude/settings.local.json` only if the person agrees
+    (`allow_rules: declined` otherwise). The launcher takes `--data-dir`.
 
 ## Plugin layout (proposal; the builder may refine)
 

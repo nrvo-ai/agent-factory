@@ -306,7 +306,7 @@ task. The service it talks to is
 - **Produces, in `scripts/lib/token.mjs`:**
   `async leadToken({ worktree, dataDir, now?, rpcImpl? }) → { token, expiresAt, repoFullName }`
   - Reads the cache at `<git-dir>/agent-factory-token`, where git-dir comes from
-    `git -C worktree rev-parse --git-dir`.
+    `git -C <worktree> rev-parse --git-dir` (`worktree` is the lead's folder, its own clone).
   - Uses the cache if more than 10 min is left. Otherwise calls `github.token { lead }` and
     rewrites the cache (0600).
   - Throws a `FactoryError` (e.g. `not_found` for a parked or retired lead).

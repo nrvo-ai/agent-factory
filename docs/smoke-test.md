@@ -152,7 +152,9 @@ trusts its folder:
 - the first relaunch exits at once;
 - the next reconcile finds `crashedTwice` and blocks the card with "lead crashed twice".
 
-Fix needed in the launcher: start with the first prompt when the folder has no conversation.
+Fixed since (final review wave): a relaunch in a folder with no conversation starts afresh with
+the first prompt and doesn't count as a crash, and the monitor picks up a new state file without
+a restart.
 
 ## Part 2: the full GitHub path (manual, still to run)
 
@@ -165,8 +167,12 @@ approving review.
    (`npm run dev:worker -w @nrvo/factory-server`) and the web app. Sign in, claim the install on
    Setup, and create a personal access token.
 2. Start the orchestrator in a scratch folder as in Part 1, with `--plugin-dir` and the scratch
-   settings. Run `/agent-factory:orchestrate`. Answer "Yes" to the trust question; "No" is broken
-   for now, see above. Restart the session once with `claude --continue`.
+   settings. Run `/agent-factory:orchestrate`. Answer either way to the trust question (with "No",
+   run `claude` once in the lead's folder, accept, then `/exit`, and check the lead starts within
+   30 minutes). Accept or decline the allow rules it offers.
+   Also check the items under "Verify before relying on it" in the plugin README: the helpers mint
+   tokens from inside the sandbox through its proxy, the lead's writes in `.claude/` and
+   `.git/agent-factory/` and its `git push` work, and auto mode never stalls it on a prompt.
 3. Open an issue on the scratch repo and comment `@agent build this`.
    - Expect: the card appears in Requested and the orchestrator wakes and claims it.
    - `~/.agent-factory/repos/<owner>/<repo>.git` appears, and the lead's clone appears at

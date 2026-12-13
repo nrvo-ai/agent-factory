@@ -16,6 +16,7 @@ reviewers: { plan: ["nrvo-dev:architecture-reviewer"], end: ["nrvo-dev:architect
 risky_paths: ["**/schema.ts", "**/drizzle/**", "packages/kernel/**"]
 follow_ups: issues
 allowed_domains: ["*.ytimg.com"]
+docker: true                      # only if leads must run Docker (it then runs outside the sandbox)
 commit_style: "<Area>: <imperative>"
 ---
 
@@ -40,6 +41,7 @@ that holds `:`, `,`, `#`, braces or brackets.
 | `risky_paths` | Globs: a plan that touches one waits for a person's OK before building. Without it the lead uses its default list (below). |
 | `follow_ups` | `issues`: every follow-up becomes a GitHub issue, and the PR body lists issue links only (the plugin's `check-follow-ups` hook enforces it). Otherwise follow-ups are plain bullets in the PR body. |
 | `allowed_domains` | Extra hosts the lead's sandbox may reach (the launcher adds them to the lead's settings when it starts the lead). |
+| `docker` | `true` lets the lead run `docker` and `docker compose` outside its sandbox (Docker can't run inside it). Outside the sandbox Docker can read and write the person's files, so set it only for repos whose contributors you trust that far. Default: off. |
 | `commit_style` | The commit subject format. Default: the style of `git log`. |
 
 Reviewer agents must answer in the format the plugin's reviewers use: one line per finding,

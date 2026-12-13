@@ -14,15 +14,17 @@ description: Lists the agent factory's leads on this machine - each lead's featu
    node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" <ORC> "${CLAUDE_PLUGIN_DATA}"
    ```
 
-   Each line is `<feature>  <lane>  tmux:<alive|gone>  seen:<age>  <lead folder>`, or `No leads.`
-   A lane of `?(<code>)` means Factory couldn't say (`not_found`: the card is gone or held;
+   Each line is `<feature>  <lane>  lead:<state>  tmux:<alive|gone>  seen:<age>  <lead folder>`, or
+   `No leads.` `lead:` is the lead's own state: `active`, `parked` (its PR was closed), `retired` (a
+   person removed it, or it left after its merge) or `?`. A lane of `?(<code>)` means Factory couldn't say (`not_found`: the card is gone or held;
    `unavailable`: Factory can't be reached; `unauthenticated`: the plugin's token is missing or
    wrong).
 3. Show the lines as a short table, then at most three lines of what needs attention:
    - `blocked` cards wait for a person: the reason is on the board.
-   - `tmux:gone` with an open lane (`starting`, `building`, `in_review`, `blocked`): the lead
-     crashed or was stopped; the orchestrator relaunches it at its next reconcile, unless the
-     factory was stopped (then `/agent-factory:orchestrate` resumes it).
+   - `lead:active` with `tmux:gone`: the lead crashed, was stopped or waits for trust; the
+     orchestrator relaunches it within 30 minutes, unless the factory was stopped (then
+     `/agent-factory:orchestrate` resumes it). `lead:parked` and `lead:retired` leads are never
+     relaunched.
    - `seen:` older than a few minutes on a running lead: its monitor can't reach Factory.
    - To watch a lead: `tmux attach -t af-<feature>` (detach with `Ctrl-b d`).
 
