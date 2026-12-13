@@ -1,7 +1,7 @@
 // Stops every running lead this orchestrator launched on this machine:
 //   node stop.mjs <orchestratorDir>
 // For each lead in the index whose tmux session is running: `status: stopping` in its lead file
-// (so the stop gate lets it stop), then C-c and the stop prompt through tmux send-keys. The lead
+// (so the stop gate lets it stop) and no `relaunches` history (resuming it is no crash), then C-c and the stop prompt through tmux send-keys. The lead
 // then follows the stop steps of /agent-factory:lead. Cards stay where they are. The orchestrator
 // file gets `stopped_at`, so the orchestrator relaunches nothing until /agent-factory:orchestrate
 // runs again. Prints how many leads were stopped.
@@ -37,8 +37,10 @@ export async function stopLeads({ orchestratorDir, exec = defaultExec, now = Dat
       continue;
     }
     // Re-read so a write the lead made meanwhile is kept.
+    // Its relaunch history goes too: the relaunch that resumes it is not a crash.
     const current = readLead(dir) ?? lead;
-    writeSettings(current.file, { ...current.data, status: 'stopping' }, current.body);
+    const { relaunches, ...data } = current.data;
+    writeSettings(current.file, { ...data, status: 'stopping' }, current.body);
     await exec('tmux', ['send-keys', '-t', target, 'C-c']);
     await exec('tmux', ['send-keys', '-t', target, '-l', STOP_PROMPT]);
     await exec('tmux', ['send-keys', '-t', target, 'Enter']);

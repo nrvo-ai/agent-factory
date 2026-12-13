@@ -212,7 +212,8 @@ At setup and on every `factory: reconcile tick`.
    - `relaunched: true`: the lead's session continues its last conversation. Nudge it so it picks
      up its work: `tmux send-keys -t <tmuxSession>: -l 'You were restarted. Run /agent-factory:lead to resume.'`,
      then `tmux send-keys -t <tmuxSession>: Enter`.
-   - `crashedTwice: true` (two relaunches within an hour): start nothing. Unless the lane is
+   - `crashedTwice: true` (two relaunches within an hour): start nothing. (Leads stopped by
+     `/agent-factory:stop` had their relaunch history cleared, so resuming them never counts.) Unless the lane is
      already `blocked`, `cards_move { agent: ME, cardId, lane: "blocked", reason: "lead crashed twice; see <host>:<leadDir>" }`,
      with `host` from `STATE` and the card id from the lead file `<leadDir>/.claude/agent-factory.local.md`
      (`card_id`; read it with Read, and use nothing else from it).

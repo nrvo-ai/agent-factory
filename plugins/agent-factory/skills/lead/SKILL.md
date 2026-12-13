@@ -14,7 +14,8 @@ GitHub comments and the card's lane.
 
 - **Never merge, never mark a PR ready, never force-push.** No `pr merge`, no `pr ready`, no
   `--force`, `--force-with-lease`, `-f` or `+refspec` push, no API call that merges. Push only
-  your own branch. A person does the rest.
+  your own branch. A person does the rest. (`GH` refuses these calls with exit 2; don't look for
+  another way.)
 - **Ask for help by blocking the card, never by waiting.** Nobody reads this terminal. When you
   need a person (a command was denied, a secret or access is missing, a decision is theirs, a step
   fails and you can't fix it), do the "Block the card" steps below and end your turn. Never ask a

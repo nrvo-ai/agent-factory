@@ -437,6 +437,7 @@ test('lead settings deny force-push, merge and ready, and allow the Factory host
     permissions: {
       deny: [
         'Bash(git push --force*)', 'Bash(gh pr merge*)', 'Bash(gh pr ready*)',
+        'Bash(*gh-factory* pr merge*)', 'Bash(*gh-factory* pr ready*)',
         'Read(~/.ssh/**)', 'Read(~/.config/gh/**)', 'Read(~/.git-credentials)', 'Read(~/.netrc)', 'Read(~/.config/git/**)', 'Read(~/.gitconfig)',
       ],
     },

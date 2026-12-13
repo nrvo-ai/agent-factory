@@ -7,7 +7,13 @@ import { join } from 'node:path';
 const BASE_DOMAINS = ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org'];
 
 // Never allowed for a lead, so they are deny rules: a permission prompt in tmux would stall it.
-const DENY = ['Bash(git push --force*)', 'Bash(gh pr merge*)', 'Bash(gh pr ready*)'];
+// Leads call gh through the plugin's wrapper (`"<plugin>/scripts/gh-factory" "<data>" -- pr merge`),
+// which a rule starting `gh` never matches; a leading `*` does (checked on Claude Code 2.1.346).
+// gh-factory refuses these itself as well.
+const DENY = [
+  'Bash(git push --force*)', 'Bash(gh pr merge*)', 'Bash(gh pr ready*)',
+  'Bash(*gh-factory* pr merge*)', 'Bash(*gh-factory* pr ready*)',
+];
 
 // The person's git and gh credentials and config: unreadable from the lead's shell commands
 // (sandbox denyRead) and from its Read tool (deny rules; `~/` is the home folder).

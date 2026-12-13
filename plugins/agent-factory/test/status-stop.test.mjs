@@ -190,3 +190,18 @@ test('stop skips index entries that are not lead folders', async () => {
   assert.equal(readSettings(join(stranger, STATE_FILE)).data.status, undefined);
   assert.ok(tmux.calls.every((c) => !c.args.includes('=af-evil:')));
 });
+
+test('stop clears each stopped lead\'s relaunch history, so resuming is not counted as a crash', async () => {
+  const s = setup([{ feature: 'csv-export', cardId: 'card_1' }, { feature: 'crashed', cardId: 'card_2' }]);
+  const history = ['2026-12-13T11:30:00.000Z', '2026-12-13T11:50:00.000Z'];
+  for (const dir of s.dirs) {
+    const f = join(dir, STATE_FILE);
+    writeSettings(f, { ...readSettings(f).data, relaunches: history });
+  }
+  await stopLeads({ orchestratorDir: s.orchestratorDir, exec: fakeTmux(new Set(['af-csv-export'])).exec, now: NOW });
+  const state = (dir) => readSettings(join(dir, STATE_FILE)).data;
+  assert.equal('relaunches' in state(s.dirs[0]), false);
+  assert.equal(state(s.dirs[0]).status, 'stopping');
+  // A lead that wasn't running keeps its history: it did crash.
+  assert.deepEqual(state(s.dirs[1]).relaunches, history);
+});
