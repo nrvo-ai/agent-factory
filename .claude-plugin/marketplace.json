@@ -1,0 +1,13 @@
+{
+  "name": "agent-factory",
+  "description": "Claude Code plugin that runs a factory of lead agents from Factory board cards.",
+  "owner": { "name": "nrvo-ai" },
+  "plugins": [
+    {
+      "name": "agent-factory",
+      "source": "./plugins/agent-factory",
+      "description": "Run a factory of Claude Code leads that build features from Factory board cards.",
+      "version": "0.1.0"
+    }
+  ]
+}
