@@ -87,6 +87,16 @@ function options(argv) {
       throw new UsageError('--owner must be a GitHub organization login');
     }
   }
+  // The code goes to this URL: only https, or plain http to this machine (the tests' fake).
+  let api;
+  try {
+    api = new URL(o['api-url']);
+  } catch {
+    throw new UsageError('--api-url must be an https URL');
+  }
+  const loopback = api.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(api.hostname);
+  if (api.protocol !== 'https:' && !loopback) throw new UsageError('--api-url must be https, or http to 127.0.0.1 or localhost');
+  o['api-url'] = o['api-url'].replace(/\/+$/, '');
   const port = Number(o.port);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new UsageError('--port must be a port number');
   const timeoutMs = Number(o['timeout-ms']);

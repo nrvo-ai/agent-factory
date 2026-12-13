@@ -69,11 +69,14 @@ export function envLines(app, keyFile) {
   return ENV_KEYS.map((k, i) => `${k}=${envValue(values[i])}\n`).join('');
 }
 
-// Keeps every line of `existing` except GITHUB_* assignments, then appends `newLines`.
+// Keeps every line of `existing` except assignments to the six ENV_KEYS this script writes
+// (other GITHUB_* lines, e.g. GITHUB_API_URL, stay), then appends `newLines`.
 export function mergeEnvFile(existing, newLines) {
-  const kept = existing
-    .split('\n')
-    .filter((l) => !/^\s*(export\s+)?GITHUB_[A-Za-z0-9_]*\s*=/.test(l));
+  const keys = new Set(ENV_KEYS);
+  const kept = existing.split('\n').filter((l) => {
+    const m = /^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=/.exec(l);
+    return !(m && keys.has(m[1]));
+  });
   while (kept.length && kept[kept.length - 1] === '') kept.pop();
   return kept.length ? `${kept.join('\n')}\n${newLines}` : newLines;
 }

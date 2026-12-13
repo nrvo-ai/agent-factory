@@ -105,7 +105,7 @@ test('the manifest matches the spec exactly', () => {
   });
 });
 
-test('envLines writes the six GitHub variables, and mergeEnvFile replaces only GITHUB_* lines', () => {
+test('envLines writes the six GitHub variables, and mergeEnvFile replaces only those six', () => {
   const lines = envLines(APP, '/k/factory-dev-test.pem');
   assert.equal(
     lines,
@@ -119,8 +119,11 @@ test('envLines writes the six GitHub variables, and mergeEnvFile replaces only G
       '',
     ].join('\n'),
   );
-  const merged = mergeEnvFile('# dev\nDEV_LOGIN=1\nGITHUB_APP_ID=1\nexport GITHUB_WEBHOOK_SECRET=old\nFACTORY_PUBLIC_URL=http://x\n', lines);
-  assert.equal(merged, `# dev\nDEV_LOGIN=1\nFACTORY_PUBLIC_URL=http://x\n${lines}`);
+  const merged = mergeEnvFile(
+    '# dev\nDEV_LOGIN=1\nGITHUB_APP_ID=1\nexport GITHUB_WEBHOOK_SECRET=old\nGITHUB_API_URL=https://ghe.example/api/v3\nGITHUB_APP_SLUGX=keep\nFACTORY_PUBLIC_URL=http://x\n',
+    lines,
+  );
+  assert.equal(merged, `# dev\nDEV_LOGIN=1\nGITHUB_API_URL=https://ghe.example/api/v3\nGITHUB_APP_SLUGX=keep\nFACTORY_PUBLIC_URL=http://x\n${lines}`);
   assert.equal(mergeEnvFile('', lines), lines);
   assert.equal(mergeEnvFile('A=1', lines), `A=1\n${lines}`);
   // A path with spaces is quoted.
@@ -309,6 +312,25 @@ test('--code refuses a bad code before calling GitHub, and refuses a code on arg
   const argv = await runCli(['--code', CODE, '--env', env, '--api-url', gh.url], { env: { HOME: home }, input: '' });
   assert.equal(argv.status, 2);
   assertNoSecret(argv.stderr);
+  assert.equal(gh.seen.length, 0);
+  assert.deepEqual(readdirSync(home), []);
+});
+
+test('--api-url takes only https or a loopback http URL, and a refused one sends nothing', async (t) => {
+  const home = tempDir(t);
+  const gh = await fakeGitHub(t);
+  const env = join(home, '.env.factory');
+  for (const url of ['http://example.com', 'http://10.0.0.1:8080', 'ftp://127.0.0.1', 'file:///etc', 'not a url']) {
+    const r = await runCli(['--code', '--env', env, '--api-url', url], { env: { HOME: home }, input: `${CODE}\n` });
+    assert.equal(r.status, 2, url);
+    assert.match(r.stderr, /--api-url/);
+    assertNoSecret(r.stderr);
+  }
+  for (const url of ['https://api.github.com', 'http://localhost:1', 'http://127.0.0.1:1']) {
+    const r = await runCli(['--verify', '--env', env, '--api-url', url], { env: { HOME: home }, input: '' });
+    assert.equal(r.status, 1, url); // accepted; fails later on the missing env file
+    assert.match(r.stderr, /no env file/);
+  }
   assert.equal(gh.seen.length, 0);
   assert.deepEqual(readdirSync(home), []);
 });
