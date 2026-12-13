@@ -14,5 +14,11 @@ export function tempDir(prefix) {
 }
 
 after(() => {
-  for (const dir of made.splice(0)) rmSync(dir, { recursive: true, force: true });
+  for (const dir of made.splice(0)) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {
+      // Keep removing the others.
+    }
+  }
 });

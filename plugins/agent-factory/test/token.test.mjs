@@ -278,6 +278,28 @@ test('the credential helper and gh-factory reach Factory through the sandbox pro
   }
 });
 
+test('gh-factory ignores AF_NO_PROXY values left unexpanded (macOS splits shebang words itself)', async () => {
+  const state = { expires: Date.now() + 3600_000 };
+  const f = await startFakeFactory({ 'github.token': tokenHandler(state) });
+  try {
+    const { root, worktree, dataDir } = setup(f.url);
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(k)) delete env[k];
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\necho "NO_PROXY=${NO_PROXY-unset} no_proxy=${no_proxy-unset}"\nenv | grep "^AF_" || true\n', { mode: 0o755 });
+    // Started by node, not the shebang: the AF_ values are what macOS's env leaves, unexpanded.
+    const r = await run([GH, dataDir, '--', 'repo', 'view'], {
+      cwd: worktree,
+      env: { ...env, AF_NO_PROXY: '${NO_PROXY}', AF_no_proxy: '${no_proxy}', PATH: `${bin}:${env.PATH}` },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'NO_PROXY=unset no_proxy=unset\n');
+  } finally {
+    await f.close();
+  }
+});
+
 test('outside a sandbox (no proxy set), gh-factory hands gh the environment it was given', async () => {
   const state = { expires: Date.now() + 3600_000 };
   const f = await startFakeFactory({ 'github.token': tokenHandler(state) });

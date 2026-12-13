@@ -32,7 +32,7 @@ export const REPLACED_LINE = 'factory: orchestrator replaced or retired; run /ag
 const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export function messageLine(m) {
-  return `factory: ${m.kind} on ${m.repoFullName}#${m.number} (card ${m.cardId}, message ${m.id}). Read it with inbox_wait, then inbox_ack.`;
+  return `factory: ${m.kind} on ${m.repoFullName}#${m.number} (card ${m.cardId}, message ${m.id}). Read it, then acknowledge it.`;
 }
 
 // Resolves 'parked' when Factory no longer knows this lead, and 'aborted' when `signal` fires.

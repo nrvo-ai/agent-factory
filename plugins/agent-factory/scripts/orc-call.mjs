@@ -36,7 +36,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const args = parseArgs(process.argv.slice(2), ['data-dir']);
   if (!args || !args.flags['data-dir'] || args.positional.length < 2 || args.positional.length > 3) fail(2, usage);
   const [dir, name, json] = args.positional;
-  const spec = OPS[name];
+  const spec = Object.hasOwn(OPS, name) ? OPS[name] : null;
   if (!spec) fail(2, `unknown op ${JSON.stringify(name)}\n${usage}`);
   let input = {};
   if (json !== undefined) {

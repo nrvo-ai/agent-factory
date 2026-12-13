@@ -552,7 +552,11 @@ test('relaunch continues the conversation with the resume prompt, and refuses af
 
     // A crash, then a recovery: once the hour since the last real relaunch is over, the lead
     // starts again, even though the orchestrator asked every 30 minutes in between.
-    assert.equal((await l.relaunch(t0 + 59 * 60_000)).crashedTwice, true);
+    // The card id is Factory's, not the lead file's.
+    l.state.card = { ...l.state.card, id: 'card_from_factory' };
+    const third = await l.relaunch(t0 + 59 * 60_000);
+    assert.equal(third.crashedTwice, true);
+    assert.equal(third.cardId, 'card_from_factory');
     const later = await l.relaunch(t0 + 61 * 60_000);
     assert.equal(later.relaunched, true);
     assert.equal(l.starts().length, 2);

@@ -27,7 +27,7 @@ function msg(id, extra = {}) {
 }
 
 const lineFor = (m) =>
-  `factory: ${m.kind} on ${m.repoFullName}#${m.number} (card ${m.cardId}, message ${m.id}). Read it with inbox_wait, then inbox_ack.`;
+  `factory: ${m.kind} on ${m.repoFullName}#${m.number} (card ${m.cardId}, message ${m.id}). Read it, then acknowledge it.`;
 
 // A session folder with a state file, a data folder with credentials, a fake clock and a
 // recording sleep that advances the clock instead of waiting.
@@ -201,8 +201,8 @@ test('prints one line per message in the exact format', async () => {
   try {
     assert.equal(await env.run(), 'aborted');
     assert.deepEqual(env.lines, [
-      'factory: comment on acme/web#42 (card card_1, message msg_1). Read it with inbox_wait, then inbox_ack.',
-      'factory: review on acme/api#7 (card card_9, message msg_2). Read it with inbox_wait, then inbox_ack.',
+      'factory: comment on acme/web#42 (card card_1, message msg_1). Read it, then acknowledge it.',
+      'factory: review on acme/api#7 (card card_9, message msg_2). Read it, then acknowledge it.',
     ]);
     assert.deepEqual(waits(env.f)[0].input, { agent: { leadId: 'lead_1', key: 'fak_l' }, waitSec: 55 });
     assert.equal(waits(env.f)[0].auth, 'Bearer tok');

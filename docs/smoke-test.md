@@ -110,7 +110,7 @@ Never use your real Claude Code setup for this. Run `claude` only in a scratch f
    monitor's next `inbox.wait` found it. The session showed:
 
    ```
-   ● Monitor event: factory: new_request on seed-org/seed-repo#90 (card smoke_card_1, message smoke_msg_1). Read it with inbox_wait, then inbox_ack. · Factory inbox
+   ● Monitor event: factory: new_request on seed-org/seed-repo#90 (card smoke_card_1, message smoke_msg_1). Read it, then acknowledge it. · Factory inbox
    ```
 
    Factory's change log then had `cards.claim` at 02:33:50, `cards.move` at 02:33:55 and

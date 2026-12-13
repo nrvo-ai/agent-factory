@@ -145,7 +145,7 @@ The plugin declares one monitor, **`factory-inbox`**, which starts in every sess
 3. **Loops forever.** It calls `inbox.wait` over RPC with `waitSec: 55`. When the call returns
    one or more messages, it prints **one line per message**, with no GitHub text:
    ```
-   factory: <kind> on <repoFullName>#<number> (card <cardId>, message <id>). Read it with inbox_wait, then inbox_ack.
+   factory: <kind> on <repoFullName>#<number> (card <cardId>, message <id>). Read it, then acknowledge it.
    ```
 4. **Never exits on errors.** On a network or server error it backs off (5 s doubling to 60 s)
    and retries. After 3 failures in a row, it prints one line:
@@ -169,8 +169,10 @@ no model turns.
 - **The plugin's own scripts** (monitor, launcher, status) use `/api/rpc`, with the URL and
   token from `<CLAUDE_PLUGIN_DATA>/credentials.json` (mode 0600). `/agent-factory:orchestrate`
   writes that file, because monitors can't read userConfig.
-- **No keys in shell commands.** Scripts read agent keys from `.local.md` files. The model reads
-  keys from its `.local.md` and passes them only as MCP tool arguments.
+- **No keys in shell commands.** Scripts read agent keys from `.local.md` files. The
+  orchestrator's key never enters its conversation: scripts register it, keep its state file and
+  make its keyed calls (see "Changes during the build", #11). A lead reads its key from its
+  `.local.md` and passes it only as MCP tool arguments.
 
 Approaches considered:
 
@@ -226,8 +228,9 @@ orchestrator_dir: /home/me/factory   # to find the orchestrator's settings
    `tmux`, `git`, `gh`, `node`, the sandbox's `bubblewrap` and `socat` on Linux, and the Factory
    connection (`me.get`).
 2. **Picks the team** (`teams.list`; asks if there's more than one).
-3. **Registers.** Calls `orchestrator.register` (or reuses the saved registration; see the
-   calls below) and writes the orchestrator `.local.md`.
+3. **Registers.** Runs `orchestrator-register.mjs`, which calls `orchestrator.register` (or
+   reuses the saved registration; see the calls below) and writes the orchestrator `.local.md`
+   itself. The model never reads or writes that file (#11).
 4. **Reconciles** with the board (below).
 5. **Goes idle.** Its turn ends; the monitor started at session start, or the person runs
    `/reload-plugins` so it starts.
@@ -439,8 +442,9 @@ with the person's git credentials. The calls below are mine.
 3. **`stop`:** commit work in progress. Push only if the cached token is still valid, then
    comment "stopped" if `gh` still works. Then exit. Otherwise the work stays committed locally,
    and the lead says so in its last line in tmux.
-4. **`/orchestrate` reuses its registration.** It first calls `orchestrator.heartbeat` with the
-   saved id and key, and registers again only if that fails.
+4. **`/orchestrate` reuses its registration.** `orchestrator-register.mjs` first calls
+   `orchestrator.heartbeat` with the saved id and key (same team only), and registers again only
+   if that fails.
    - **Factory change (on #629):** `cards.claim` also accepts a card in `starting` that has no
      lead and whose orchestrator is retired (a re-claim). Then cards stranded by an old
      registration aren't lost.
@@ -533,6 +537,22 @@ updated for the lead layout (R16); the rest is recorded here.
   - `/agent-factory:orchestrate` offers allow rules for the plugin's own commands and writes them
     to `<orchestrator folder>/.claude/settings.local.json` only if the person agrees
     (`allow_rules: declined` otherwise). The launcher takes `--data-dir`.
+- **Smoke-test fixes (#8, #11).** These replace the matching text above:
+  - **#8:** the helpers run Node without `NO_PROXY`/`no_proxy` (`env -u` in their shebangs and in
+    the clone's `credential.helper`), so their Factory request always goes through the sandbox's
+    proxy when one is set, even for a Factory on `localhost` or a private network, which the
+    sandbox's `NO_PROXY` lists. `gh-factory` gives `gh` its `NO_PROXY` back (not on macOS, whose
+    kernel splits the shebang so `env` can't carry the value). With no proxy set nothing changes.
+  - **#11:** the orchestrator's key never enters its conversation. `orchestrator-register.mjs`
+    registers or reuses the registration and writes the state file; `orchestrator-state.mjs`
+    prints it without the key and sets `trust_clones`, `allow_rules`, `max_leads` and
+    `clones_dir`; `orc-call.mjs` makes the orchestrator's keyed calls (`cards_claim`,
+    `cards_move`, `inbox_wait`, `inbox_ack`). The skill never reads or writes the file with Read,
+    Write or Edit. A relaunch that finds a lead crashed twice returns the card's `cardId` and
+    `lane` (Factory's), so the orchestrator never reads a lead's file. The monitor's message line
+    ends `Read it, then acknowledge it.`, naming no tool.
+  - Still accepted (R15): a lead's key appears in its own tool calls and transcript, because the
+    lead reads it and passes it as an MCP tool argument. The machine is the trust boundary.
 
 ## Plugin layout (proposal; the builder may refine)
 

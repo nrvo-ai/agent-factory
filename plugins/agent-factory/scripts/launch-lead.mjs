@@ -580,7 +580,7 @@ export async function relaunchLead({
     const age = now - Date.parse(t);
     return age >= 0 && age < HOUR_MS;
   });
-  if (!fresh && recent.length >= 1) return { tmuxSession, relaunched: false, crashedTwice: true, leadState, cardId: data.card_id, lane: card.lane };
+  if (!fresh && recent.length >= 1) return { tmuxSession, relaunched: false, crashedTwice: true, leadState, cardId: card.id, lane: card.lane };
   // The lead may have turned .claude into a link to somewhere else.
   leadFolder(worktree, ['.claude']);
   if (!fresh) writeSettings(file, { ...data, relaunches: [...past, new Date(now).toISOString()].slice(-KEEP_RELAUNCHES) }, settings.body);

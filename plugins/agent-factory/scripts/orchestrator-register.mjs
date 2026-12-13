@@ -75,15 +75,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     process.exit(2);
   }
   const { flags, positional } = args;
-  let secrets = [];
+  const orchestratorDir = resolve(positional[0]);
+  const dataDir = resolve(flags['data-dir']);
+  // Everything that could be echoed back is masked, also when registering fails.
+  let secrets = [loadCredentials(dataDir)?.token];
+  try {
+    secrets.push(readSettings(join(orchestratorDir, STATE_FILE))?.data?.key);
+  } catch {
+    // Malformed: registerOrchestrator reports it.
+  }
   try {
     const out = await registerOrchestrator({
-      orchestratorDir: resolve(positional[0]),
-      dataDir: resolve(flags['data-dir']),
+      orchestratorDir,
+      dataDir,
       teamId: flags.team,
       host: flags.host ?? hostname(),
     });
-    secrets = out.secrets;
+    secrets = [...secrets, ...out.secrets];
     console.log(mask(JSON.stringify({ orchestratorId: out.orchestratorId, reused: out.reused }), secrets));
   } catch (e) {
     const what = e?.name === 'FactoryError' ? `cannot register (${e.code}): ${e.message}` : String(e?.message ?? e);

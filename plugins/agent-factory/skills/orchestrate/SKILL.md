@@ -20,7 +20,8 @@ lead does all the work on GitHub; you never do.
   Show it with `ORC-STATE`, change it with `ORC-STATE --set`, register with `REGISTER`, and make
   every call that needs your key (`cards_claim`, `cards_move`, `inbox_wait`, `inbox_ack`) with
   `ORC-CALL`, never as a Factory MCP tool. Never put a key in a Bash command, a file or a reply.
-  The same goes for a lead's state file: never read it.
+  The same goes for a lead's state file: never read it. If `ORC-STATE` or `REGISTER` says
+  `STATE` is malformed, tell the person and stop: never open the file to look.
 - **Never touch a lead's folder or the factory cache.** Lead folders live under
   `<clones_dir>/<owner>/<repo>/af-<feature>`; the cache is `<clones_dir>/<owner>/<repo>.git`. Never
   run git there, never `git gc`, `prune` or `repack` the cache, never edit or delete files there by
@@ -187,7 +188,7 @@ Then end your turn.
 
 Monitor events arrive as `Monitor event: <line> · Factory inbox`. Run `ORC-STATE` first.
 
-- `factory: <kind> on <repo>#<n> (card <cardId>, message <id>). Read it with inbox_wait, then inbox_ack.`
+- `factory: <kind> on <repo>#<n> (card <cardId>, message <id>). Read it, then acknowledge it.`
   Run `ORC-CALL inbox_wait`. It returns every message waiting for you; handle each one as below,
   and `ORC-CALL inbox_ack '{"messageId":"<id>"}'` it when handled. A message you don't ack comes
   back.

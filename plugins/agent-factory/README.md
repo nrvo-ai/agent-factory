@@ -22,7 +22,9 @@ The design is in [the spec](../../docs/superpowers/specs/2026-12-13-agent-factor
   PATH. The leads' credential helper and `gh-factory` run Node with `--use-env-proxy`, so their
   calls to Factory go through the sandbox's proxy; older Node versions don't have that option.
   They run Node without `NO_PROXY`, so a Factory on `localhost` or a private network, which the
-  sandbox's `NO_PROXY` lists, is still reached through the proxy. `gh` itself keeps `NO_PROXY`.
+  sandbox's `NO_PROXY` lists, is still reached through the proxy. `gh` itself keeps `NO_PROXY`,
+  except on macOS, where the kernel splits the helper's first line so `env` can't carry the value:
+  there `gh` runs without `NO_PROXY`, which matters only for a `gh` host on such a network.
 - **On Linux, `bubblewrap` and `socat`** for the leads' sandbox
   (`sudo apt install bubblewrap socat`, or `sudo dnf install bubblewrap socat`). macOS needs
   nothing extra. Check that bubblewrap may run: `bwrap --ro-bind / / true` must print nothing and
@@ -79,7 +81,9 @@ It checks the requirements and tells you exactly what is missing. Then it picks 
 (it asks if you have several), and registers as the team's orchestrator. Registering retires any
 other orchestrator of that team. A script registers and saves its state in
 `.claude/agent-factory.local.md` (mode 0600, kept out of git), so the orchestrator's key never
-shows in the session. Then it starts leads for any cards already waiting.
+shows in the session. Then it starts leads for any cards already waiting. Switching this folder
+to another team registers there; the old team's registration stays until someone registers as
+its orchestrator again.
 
 **The trust question.** The first time, it asks once:
 

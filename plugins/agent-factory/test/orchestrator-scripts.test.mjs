@@ -193,6 +193,22 @@ test('orchestrator-register fails without a key in its output when Factory refus
   }
 });
 
+test('orchestrator-register masks the saved key and the token in an error Factory echoes', async () => {
+  const f = await startFakeFactory({
+    'orchestrator.heartbeat': () => ({ error: { code: 'unauthenticated', message: `bad key ${OLD_KEY}` } }),
+    'orchestrator.register': () => ({ error: { code: 'forbidden', message: `token ${PAT} and key ${OLD_KEY} refused` } }),
+  });
+  try {
+    const { orc, dataDir } = setup(f.url, { data: saved });
+    const r = await run(REGISTER, ['--data-dir', dataDir, orc, '--team', 'team_1']);
+    assert.equal(r.status, 1);
+    noSecret(r);
+    assert.match(r.stderr, /\(forbidden\): token \[key\] and key \[key\] refused/);
+  } finally {
+    await f.close();
+  }
+});
+
 test('orchestrator-register needs the saved credentials and its arguments', async () => {
   const orc = tempDir('af-orc-');
   const r = await run(REGISTER, ['--data-dir', join(orc, 'nothing'), orc, '--team', 'team_1']);
@@ -316,6 +332,10 @@ test('orc-call refuses other ops, input carrying credentials, and a folder with 
     for (const args of [
       [orc, 'orchestrator_register', '{}'],
       [orc, 'github_token', '{}'],
+      [orc, 'constructor'],
+      [orc, 'toString'],
+      [orc, '__proto__'],
+      [orc, 'hasOwnProperty', '{}'],
       [orc, 'cards_claim', '{"cardId":"c1","key":"x"}'],
       [orc, 'cards_move', '{"cardId":"c1","agent":{"leadId":"l","key":"x"}}'],
       [orc, 'cards_claim', '{"cardId":"c1","orchestratorId":"o"}'],
