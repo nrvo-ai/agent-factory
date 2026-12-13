@@ -21,6 +21,8 @@ The design is in [the spec](../../docs/superpowers/specs/2026-12-13-agent-factor
 - **Node.js 22.21 or later in the 22 line, or 24.5 or later**, **tmux**, **git** and **gh** on your
   PATH. The leads' credential helper and `gh-factory` run Node with `--use-env-proxy`, so their
   calls to Factory go through the sandbox's proxy; older Node versions don't have that option.
+  They run Node without `NO_PROXY`, so a Factory on `localhost` or a private network, which the
+  sandbox's `NO_PROXY` lists, is still reached through the proxy. `gh` itself keeps `NO_PROXY`.
 - **On Linux, `bubblewrap` and `socat`** for the leads' sandbox
   (`sudo apt install bubblewrap socat`, or `sudo dnf install bubblewrap socat`). macOS needs
   nothing extra. Check that bubblewrap may run: `bwrap --ro-bind / / true` must print nothing and
@@ -254,8 +256,10 @@ a scratch repo) covers them. Check them before you rely on the factory:
 
 - **The helpers through the sandbox.** The credential helper and `gh-factory` read
   `<plugin data>/credentials.json` and the lead's state file, and reach Factory through the
-  sandbox's proxy. Tests prove the proxy path with a local proxy; that the sandbox lets them read
-  those files and reach Factory is unverified.
+  sandbox's proxy, also when the sandbox's `NO_PROXY` lists Factory's host. Tests prove the proxy
+  path with a local proxy and `NO_PROXY=localhost,127.0.0.1`. The smoke test's Part 2 needed a
+  `NO_PROXY= no_proxy=` prefix for a Factory on `localhost` before this was fixed (#8); a run
+  without the prefix is still to be done.
 - **Writes the sandbox or Claude Code may refuse.** A lead writes its state file in `.claude/`,
   its plan and PR-body files in `.git/agent-factory/`, and pushes without `-u`. Claude Code treats
   `.git` and `.claude` as protected paths; whether a write there is allowed, refused or asked

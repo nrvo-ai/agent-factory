@@ -207,14 +207,23 @@ test('a corrupt cache file is replaced by a fresh token', async () => {
   }
 });
 
-// The environment of a sandboxed lead command: only the sandbox's proxy leads out.
+// The environment of a sandboxed lead command: only the sandbox's proxy leads out, and, as in
+// Claude Code's sandbox, NO_PROXY lists localhost, where this test's Factory runs.
+const SANDBOX_NO_PROXY = 'localhost,127.0.0.1,::1';
 function behindProxy(proxyUrl, certFile) {
   const env = { ...process.env };
   for (const k of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(k) || k === 'NODE_USE_ENV_PROXY') delete env[k];
-  return { ...env, HTTPS_PROXY: proxyUrl, HTTP_PROXY: proxyUrl, NODE_EXTRA_CA_CERTS: certFile };
+  return {
+    ...env,
+    HTTPS_PROXY: proxyUrl,
+    HTTP_PROXY: proxyUrl,
+    NO_PROXY: SANDBOX_NO_PROXY,
+    no_proxy: SANDBOX_NO_PROXY,
+    NODE_EXTRA_CA_CERTS: certFile,
+  };
 }
 
-test('the credential helper and gh-factory reach Factory through the sandbox proxy (HTTPS_PROXY)', async (t) => {
+test('the credential helper and gh-factory reach Factory through the sandbox proxy (HTTPS_PROXY), whatever NO_PROXY says', async (t) => {
   const work = tmp();
   const tls = localhostCert(work);
   if (!tls) return t.skip('openssl is not installed');
@@ -224,6 +233,7 @@ test('the credential helper and gh-factory reach Factory through the sandbox pro
   try {
     const { root, worktree, dataDir } = setup(f.url);
     const target = new URL(f.url).host;
+    assert.match(target, /^localhost:\d+$/);
     const env = behindProxy(proxy.url, tls.certFile);
     const cache = join(git(worktree, 'rev-parse', '--absolute-git-dir'), 'agent-factory-token');
     const credentialInput = 'protocol=https\nhost=github.com\n\n';
@@ -236,23 +246,53 @@ test('the credential helper and gh-factory reach Factory through the sandbox pro
     assert.equal(viaGit.stdout, 'username=x-access-token\npassword=ghs_1\n');
     assert.deepEqual(proxy.connects, [target]);
 
-    // gh-factory, started by its own shebang as a lead runs it.
+    // The helper started by its own shebang.
+    rmSync(cache);
+    const viaShebang = await runCmd(HELPER, [dataDir, 'get'], { cwd: worktree, env, input: credentialInput });
+    assert.equal(viaShebang.stdout, 'username=x-access-token\npassword=ghs_2\n');
+    assert.deepEqual(proxy.connects, [target, target]);
+    proxy.connects.length = 1;
+    state.n = 1;
+
+    // gh-factory, started by its own shebang as a lead runs it. gh itself keeps the NO_PROXY it
+    // was given: only the helper's own Factory request ignores it.
     rmSync(cache);
     const bin = join(root, 'bin');
     mkdirSync(bin);
-    writeFileSync(join(bin, 'gh'), '#!/bin/sh\necho "TOKEN=$GH_TOKEN"\n', { mode: 0o755 });
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\necho "TOKEN=$GH_TOKEN"\necho "NO_PROXY=${NO_PROXY-unset} no_proxy=${no_proxy-unset}"\nenv | grep "^AF_" || true\n', { mode: 0o755 });
     const gh = await runCmd(GH, [dataDir, '--', 'repo', 'view'], { cwd: worktree, env: { ...env, PATH: `${bin}:${env.PATH}` } });
     assert.equal(gh.status, 0, gh.stderr);
     assert.match(gh.stdout, /^TOKEN=ghs_2$/m);
+    assert.match(gh.stdout, new RegExp(`^NO_PROXY=${SANDBOX_NO_PROXY} no_proxy=${SANDBOX_NO_PROXY}$`, 'm'));
+    assert.doesNotMatch(gh.stdout, /^AF_/m);
     assert.deepEqual(proxy.connects, [target, target]);
 
-    // The check is live: node without the proxy option goes around the proxy.
+    // The check is live: node with the proxy option but the sandbox's NO_PROXY goes around the proxy.
     rmSync(cache);
-    const direct = await runCmd(process.execPath, [HELPER, dataDir, 'get'], { cwd: worktree, env, input: credentialInput });
+    const direct = await runCmd(process.execPath, ['--use-env-proxy', HELPER, dataDir, 'get'], { cwd: worktree, env, input: credentialInput });
     assert.equal(direct.stdout, 'username=x-access-token\npassword=ghs_3\n');
     assert.equal(proxy.connects.length, 2);
   } finally {
     await proxy.close();
+    await f.close();
+  }
+});
+
+test('outside a sandbox (no proxy set), gh-factory hands gh the environment it was given', async () => {
+  const state = { expires: Date.now() + 3600_000 };
+  const f = await startFakeFactory({ 'github.token': tokenHandler(state) });
+  try {
+    const { root, worktree, dataDir } = setup(f.url);
+    const env = { ...process.env };
+    for (const k of Object.keys(env)) if (/^(https?|all|no)_proxy$/i.test(k)) delete env[k];
+    const bin = join(root, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'gh'), '#!/bin/sh\necho "NO_PROXY=${NO_PROXY-unset} no_proxy=${no_proxy-unset}"\nenv | grep "^AF_" || true\n', { mode: 0o755 });
+    const r = await runCmd(GH, [dataDir, '--', 'repo', 'view'], { cwd: worktree, env: { ...env, PATH: `${bin}:${env.PATH}` } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'NO_PROXY=unset no_proxy=unset\n');
+    assert.equal(state.n, 1);
+  } finally {
     await f.close();
   }
 });

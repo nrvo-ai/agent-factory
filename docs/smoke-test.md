@@ -323,8 +323,10 @@ lead by hand) were not run.
    - The initial `git ls-remote` worked only because the repo is public.
    - This affects dev and any Factory URL on a host in `NO_PROXY` (localhost, private ranges). A
      public Factory URL is not affected.
-   - Fix idea: the helpers drop the sandbox's `NO_PROXY` for the Factory call, or use the proxy
-     explicitly when `HTTPS_PROXY` is set.
+   - Fixed after this run (nrvo-ai/agent-factory#8): both helpers run Node without
+     `NO_PROXY`/`no_proxy` (`env -u` in their shebangs and in the clone's `credential.helper`), so
+     their Factory request always goes through the proxy when one is set. `gh` gets `NO_PROXY`
+     back. No prefix is needed any more; the next Part 2 run should confirm it.
 2. **The stop gate fired while the build task agent was still running.**
    - The message was `Commits after the end review: run the end review, or move the card to
      blocked …`. The only commit after BASE was the lead's empty "start" commit, and

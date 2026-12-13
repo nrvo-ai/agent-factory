@@ -188,8 +188,10 @@ function leadFolder(leadDir, parts, { create = false } = {}) {
 // follows the installed plugin.
 // --use-env-proxy: inside a lead's sandbox the only way out is the sandbox's proxy (HTTPS_PROXY),
 // which Node's fetch ignores without it (Node 22.21 / 24.5 and later; see package.json engines).
+// env -u NO_PROXY -u no_proxy: the sandbox's NO_PROXY lists localhost and private ranges, which the
+// sandbox won't let node reach directly; without it, a Factory there is reached through the proxy.
 export const credentialHelperCommand = (pluginRoot, dataDir) =>
-  `!node --use-env-proxy ${shellQuote(join(pluginRoot, 'scripts', 'git-credential-factory'))} ${shellQuote(dataDir)}`;
+  `!env -u NO_PROXY -u no_proxy node --use-env-proxy ${shellQuote(join(pluginRoot, 'scripts', 'git-credential-factory'))} ${shellQuote(dataDir)}`;
 
 async function setHelper(gitConfig, pluginRoot, dataDir) {
   await succeeds(gitConfig(['--unset-all', 'credential.helper'])); // exits 5 when none is set

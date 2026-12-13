@@ -216,7 +216,7 @@ test('creates the cache, the lead clone, lead file, settings and exclude, and st
       .split('\n');
     assert.equal(helpers.length, 2);
     assert.equal(helpers[0], '');
-    assert.equal(helpers[1], `!node --use-env-proxy '${HELPER}' '${s.dataDir}'`);
+    assert.equal(helpers[1], `!env -u NO_PROXY -u no_proxy node --use-env-proxy '${HELPER}' '${s.dataDir}'`);
     assert.equal(git(s.clone, 'config', '--local', 'user.name'), 'agent-factory[bot]');
     assert.equal(git(s.clone, 'config', '--local', 'user.email'), 'agent-factory@users.noreply.github.com');
     // Pushing needs no -u (which would write .git/config from the sandbox): the branch already
@@ -752,7 +752,7 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
     const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
       .replace(/\n$/, '')
       .split('\n');
-    assert.deepEqual(helpers, ['', `!node --use-env-proxy '${join(newRoot, 'scripts', 'git-credential-factory')}' '${newData}'`]);
+    assert.deepEqual(helpers, ['', `!env -u NO_PROXY -u no_proxy node --use-env-proxy '${join(newRoot, 'scripts', 'git-credential-factory')}' '${newData}'`]);
     // Relaunch edits a copy of the config file: it never runs git in the lead's clone.
     const relaunchGit = s.calls.slice(s.calls.findIndex((c) => c.cmd === 'tmux' && c.args[0] === 'new-session') + 1).filter((c) => c.cmd === 'git');
     assert.ok(relaunchGit.length > 0);
