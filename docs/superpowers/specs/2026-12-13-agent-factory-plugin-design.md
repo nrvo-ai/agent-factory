@@ -24,7 +24,7 @@ for any repo. Repo-specific knowledge stays in each repo.
 - **One command** in a `claude` session makes it the orchestrator. After that the session costs
   nothing while idle, and wakes only when Factory has something for it.
 - **Cards become leads.** For each card the orchestrator claims, a lead starts in its own
-  worktree and tmux session, opens a draft PR, builds the feature, and answers everything Factory
+  clone and tmux session, opens a draft PR, builds the feature, and answers everything Factory
   routes to it until the PR merges.
 - **Leads run unattended**, and ask for help on the board (a Blocked card) instead of waiting
   silently in tmux.
@@ -103,7 +103,8 @@ The ops agents use. The MCP tool name is the op name with `_`. Field names are e
   - Docker doesn't work inside it, so Docker goes in `excludedCommands`.
   - Git over HTTPS works with `github.com` allowed.
   - It's a guardrail, not a security boundary. Containers are the real boundary, and come later.
-- **Trust.** A new worktree of an already-trusted repo inherits that repo's trust.
+- **Trust.** A new worktree of an already-trusted repo inherits that repo's trust. A lead's own
+  clone is a new folder and does not; see "Changes during the build" (trust decision).
 - **Starting a lead.** `claude "<prompt>"` starts an interactive session with a first prompt.
   The interaction of a positional prompt with other flags must be checked by the builder; see
   "Left to the builder".
@@ -200,7 +201,7 @@ max_leads: 3
 clones_dir: ~/.agent-factory/repos   # the factory's own clones (decided: never the person's)
 ```
 
-**Lead** (in its worktree):
+**Lead** (in its own clone):
 ```yaml
 role: lead
 factory_url: https://factory.example
@@ -253,16 +254,16 @@ The orchestrator never runs `gh` or `git push`.
 **Reconcile**, at `/orchestrate` and every 30 minutes when woken by the monitor's tick line: the
 monitor prints `factory: reconcile tick` every 30 min while role=orchestrator.
 - Lists active leads on the board for this team, and the lead `.local.md` files it launched
-  (found through a `leads/` index in the orchestrator's folder).
+  (found through the index `.claude/agent-factory/leads.json` in the orchestrator's folder).
 - **A lead whose tmux session is gone** but whose card is open: relaunch it once with
-  `claude --continue` in its worktree. A second crash within the hour moves the card to Blocked
-  with "lead crashed twice; see <host>:<worktree>".
+  `claude --continue` in its folder. A second crash within the hour moves the card to Blocked
+  with "lead crashed twice; see <host>:<leadDir>".
 - **A card stuck in `starting`** with no lead for more than 10 min (the orchestrator died
   mid-launch): launch a lead for it.
 - Re-checks Requested cards when below `max_leads`.
 
 `/agent-factory:status` prints the leads on this machine: card, lane, tmux session, last
-heartbeat and worktree. `/agent-factory:stop` sends every local lead a stop: it writes
+heartbeat and lead folder. `/agent-factory:stop` sends every local lead a stop: it writes
 `status: stopping` into each lead's `.local.md` and sends `C-c` plus a prompt through
 `tmux send-keys`. Each lead commits and pushes its work in progress and comments "stopped
 mid-flight" on its PR. Cards stay where they are, so the next `/orchestrate` resumes them.
@@ -274,38 +275,53 @@ Bash. It takes no keys as arguments:
 1. Reads the orchestrator's `.local.md` (key, `clones_dir`) and gets the card over RPC.
 2. Calls `leads.register` over RPC with the orchestrator's key, plus `prNumber` for an adopted
    PR. This comes first, so every git operation after it can use the lead's token.
-3. Uses **the factory's own clone** `<clones_dir>/<owner>/<repo>`, cloning it on first use.
-   **Decided: never the person's own clones.** The clone's git config is reset:
-   - `credential.helper` set to empty, then to the plugin's `git-credential-factory` only
-   - the remote is `https://github.com/<owner>/<repo>.git`
+3. Fetches into **the factory's cache** `<clones_dir>/<owner>/<repo>.git`, a bare repo it
+   creates on first use. **Decided: never the person's own clones.** Only the launcher writes
+   the cache, and it is never `gc`'d or pruned, because lead clones borrow its objects. Every git
+   call the launcher makes runs without global or system git config, with no hooks, no
+   fsmonitor, no credential helper, https only, and the lead's token as an `http.extraHeader`
+   passed through `GIT_CONFIG_*` environment variables (never argv, never a config file). The
+   remote is `https://github.com/<owner>/<repo>.git`.
+4. Creates **the lead's own clone** `<clones_dir>/<owner>/<repo>/af-<feature>` with
+   `git clone --shared` from the cache (objects borrowed by path, no hardlinks to the cache's
+   files), on `feat/<feature>` from the default branch; for an adopted PR, on that PR's head
+   branch. The clone's config names only the plugin's `git-credential-factory` (after an empty
+   `credential.helper` reset), and commits as `agent-factory[bot]`. After this step the launcher
+   never runs git in the lead's clone again: the lead may change anything in it.
+5. Writes the lead's `.local.md` and settings (below), adds the clone's path to the
+   orchestrator's index `.claude/agent-factory/leads.json`, and makes sure Claude Code trusts the
+   new folder (or blocks the card with "trust needed"; see "Changes during the build").
+6. Starts `tmux new-session -d -s af-<feature> -c <leadDir> env … claude --permission-mode auto
+   "<first prompt>"`. The first prompt: "You are a factory lead. Run /agent-factory:lead." The
+   `env …` prefix removes the person's credentials from the lead's environment (SSH agent,
+   askpass, GitHub tokens, injected git config), sets `GIT_CONFIG_GLOBAL=/dev/null`,
+   `GIT_CONFIG_NOSYSTEM=1` and an empty `GH_CONFIG_DIR`.
+7. Prints `{ leadId, label, worktree, tmuxSession }` to stdout (no key). `worktree` is the lead's
+   folder; the name is kept for the JSON shape.
 
-   So no git operation in it can authenticate as the person. Every git call passes the lead's
-   `.local.md` path to the helper through `GIT_CONFIG_*` environment variables. The launcher
-   then runs `git fetch` and creates the worktree `<clone>/.claude/worktrees/af-<feature>` on
-   `feat/<feature>` from the default branch. For an adopted PR, it checks out that PR's branch
-   instead. The clone's `.git` folder joins the lead sandbox's `filesystem.allowWrite`.
-4. Writes the lead's `.local.md`, adds its path to the orchestrator's `leads/` index, and writes
-   the lead's settings (below).
-5. Starts `tmux new-session -d -s af-<feature> -c <worktree> claude --permission-mode auto
-   "<first prompt>"`. The first prompt: "You are a factory lead. Run /agent-factory:lead."
-6. Prints `{ leadId, label, worktree, tmuxSession }` to stdout (no key).
+A failure after `leads.register` moves the card to blocked with `launch failed: <step>`.
 
-**Swappable means** everything a lead needs is in its worktree: `.local.md`, settings, and the
-`credentials.json` path. A container launcher (later) mounts the worktree and the plugin and runs
-the same `claude` command.
+**Swappable means** everything a lead needs is in its own clone: `.local.md`, settings, and the
+`credentials.json` path. A container launcher (later) mounts the lead's clone and the plugin and
+runs the same `claude` command.
 
-**Lead settings.** Written to `<worktree>/.claude/settings.local.json`, which is gitignored:
+**Lead settings.** Written to `<leadDir>/.claude/settings.local.json`, which is kept out of git
+through the clone's `.git/info/exclude`:
 - `sandbox`:
   - `enabled: true` and `autoAllowBashIfSandboxed: true`
   - `excludedCommands: ["docker *", "docker compose *"]`
   - `network.allowedDomains`: `github.com`, `api.github.com`, `*.githubusercontent.com`,
-    `registry.npmjs.org`, plus the repo file's `allowed_domains`
-  - `filesystem.allowWrite`: the npm cache folder
-- `permissions.deny: ["Bash(git push --force*)", "Bash(gh pr merge*)", "Bash(gh pr ready*)"]`
-  These are never allowed (see the lead rules).
+    `registry.npmjs.org`, the Factory host, plus the repo file's `allowed_domains`
+  - `filesystem.allowWrite`: the npm cache folder (the lead's clone, `.git` included, is its
+    working folder already)
+  - `filesystem.denyRead`: the person's git and gh credentials and config (`~/.config/gh`,
+    `~/.git-credentials`, `~/.ssh`, `~/.netrc`, `~/.config/git`, `~/.gitconfig`)
+- `permissions.deny`: `Bash(git push --force*)`, `Bash(gh pr merge*)`, `Bash(gh pr ready*)`, the
+  same two for the `gh-factory` wrapper (`Bash(*gh-factory* pr merge*)`, `…pr ready*`), and
+  `Read(…)` rules for the same credential paths. These are never allowed (see the lead rules).
 
-These settings apply to the lead session only. The person's other sessions in the same repo are
-untouched, because the settings file is in the lead's worktree.
+These settings apply to the lead session only. The person's other sessions are untouched, because
+the settings file is in the lead's own clone.
 
 ### The lead
 
@@ -322,7 +338,7 @@ feature-lead workflow, drawing on `nrvo-dev`'s `feature-lead.md`.
 **Steps:**
 1. **Orient.** Read the `.local.md`, the card (`cards_get`), the source issue or PR (with
    `gh` and the token), the repo's `CLAUDE.md`, and `.claude/agent-factory.md` (below).
-2. **Token.** Call `github_token`, then write the token to `<worktree>/.git/agent-factory-token`
+2. **Token.** Call `github_token`, then write the token to `<leadDir>/.git/agent-factory-token`
    (0600, outside the work tree). A plugin `git` credential helper and a `gh` wrapper read that
    file, so git and `gh` act as `factory[bot]`. The lead calls `github_token` again when it's
    within 10 minutes of `expiresAt`.
@@ -341,7 +357,7 @@ feature-lead workflow, drawing on `nrvo-dev`'s `feature-lead.md`.
      outsiders' comments). It moves the card back to building.
 5. **Plan review**, by the repo's reviewers or the generic `plan-reviewer`. The lead fixes what
    comes back, or disputes it in the report.
-6. **Build** through task subagents in the worktree.
+6. **Build** through task subagents in the lead's clone.
 7. **Test.** Run the repo file's `setup`, then its `test` commands, `qa` for web changes when
    set, then `teardown`.
 8. **End review**, by the repo's reviewers or the generic `code-reviewer`, with at most 2 fix
@@ -359,8 +375,9 @@ feature-lead workflow, drawing on `nrvo-dev`'s `feature-lead.md`.
 - `ci_failed`: read the failing job's log, fix, push, ack.
 - `conflict`: merge the default branch in (no rebase, no force), test, push. If the conflict needs
   a judgement call, comment, block the card, and ask.
-- `merged`: run teardown, remove the worktree, delete the local branch, `leads_deregister`,
-  remove itself from the orchestrator's `leads/` index, and exit the session (`/exit`).
+- `merged`: run teardown, `leads_deregister`, set `status: done` and end the turn. The stop hook
+  then closes the lead's tmux session, and the orchestrator's next reconcile
+  (`status.mjs --prune`) removes the lead's clone and its `leads.json` entry.
 - `closed`: comment nothing. The lead stays parked (Factory parks it). On `reopened`, it resumes.
 - `stop`: commit and push work in progress, comment "stopped", exit. No deregister: Factory has
   already retired the lead.
@@ -415,7 +432,7 @@ with the person's git credentials. The calls below are mine.
 2. **Tokens never go through the model.** Factory's RPC serves bearer-token callers on the MCP
    surface, so the plugin's `git-credential-factory` helper and `gh-factory` wrapper call
    `github.token` over RPC themselves, with the lead key from `.local.md`. They cache it in
-   `$(git rev-parse --git-dir)/agent-factory-token` (0600), which is a per-worktree git dir, and
+   `$(git rev-parse --git-dir)/agent-factory-token` (0600), which is the lead clone's own `.git`, and
    refresh it 10 minutes before expiry.
    - Lead step 2 becomes: check that `gh-factory auth status` works.
    - The Factory host joins the lead sandbox's `allowedDomains`.
@@ -440,6 +457,54 @@ with the person's git credentials. The calls below are mine.
    `/orchestrate` never sees or asks for the token. The builder verifies that hooks receive the
    sensitive option.
 7. **Never-allowed commands are `deny` rules,** not `ask`. A prompt in tmux is an anti-goal.
+
+## Changes during the build (2026-12-13)
+
+Rulings made while building that changed behaviour from the text above. The text above has been
+updated for the lead layout (R16); the rest is recorded here.
+
+- **R3:** the launcher records `default_branch` in the lead's `.local.md`; the stop gate compares
+  with `origin/<default_branch>`.
+- **R6, R7:** the monitor pauses 15 s after a reply that still holds unacked messages (otherwise
+  it would spin), and its warning line carries Factory's error code, not an HTTP status.
+- **R10:** the lead's session runs with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`,
+  and commits as `agent-factory[bot]`, so the person's git identity, helpers and url rewrites
+  never reach a lead.
+- **R11:** a launch that fails after `leads.register` moves the card to blocked
+  (`launch failed: <step>`) with the lead's key.
+- **R12:** a relaunch points the clone's credential helper at the current plugin folder.
+- **R13:** a relaunch takes nothing that grants trust or picks a path from the lead-writable
+  `.local.md`; it honours `CLAUDE_CONFIG_DIR` and writes through symlinks only after `realpath`.
+- **R14:** the lead's environment loses the person's SSH agent, askpass and GitHub tokens, gets an
+  empty `GH_CONFIG_DIR`, and the sandbox hides the person's credential files; the launcher's own
+  git runs with no hooks, no fsmonitor, TLS verified, no proxy, https only.
+- **R15:** accepted for v1: a lead can read `credentials.json` (the person's Factory token) and
+  the orchestrator's key, so the machine is the trust boundary. Containers are the fix.
+- **R16:** each lead gets its own clone at `<clones_dir>/<owner>/<repo>/af-<feature>`, borrowing
+  objects from a bare cache `<clones_dir>/<owner>/<repo>.git` that only the launcher writes. This
+  replaces the shared clone plus worktree. The launcher never runs git in a lead's clone after
+  creating it.
+- **R17:** the lead's clone uses `--shared` (no hardlinks to the cache), the launcher refuses
+  planted symlinks in the lead's folder, and repo names ending in `.git` are refused.
+- **R18:** the stop gate blocks twice, then lets the stop through with `status: blocked`.
+- **R19:** `gh-factory` refuses `pr merge`, `pr ready` and API merge calls, and deny rules cover
+  the wrapper's form. The real guarantee is GitHub branch protection requiring a person's
+  approving review, which every factory repo must have.
+- **R19a:** the stop hook ends a finished lead's tmux session (`done`, `stopped`, `parked`);
+  `status.mjs --prune` removes merged leads' folders; the orchestrator records `stopped_at` after
+  `/agent-factory:stop`; the follow-up check also covers `gh-factory pr create`; `[fork]` requests
+  are acked and reported (they have no card).
+- **R20:** resuming leads after `/agent-factory:stop` doesn't count towards "crashed twice".
+- **R21:** adopted PRs get orientation; `stop.mjs` handles each lead on its own and leaves `done`
+  and `parked` leads alone; the launcher's `--relaunch --nudge` types the resume prompt.
+- **Trust decision (user, option C):** `/agent-factory:orchestrate` asks once "Let the factory
+  mark its own clones as trusted?" and saves `trust_clones`. Yes: the launcher marks each new lead
+  folder (only folders inside `clones_dir`) as trusted in Claude Code's config. No: every new lead
+  blocks its card with "trust needed: run claude once in <folder> and accept".
+- **Index file:** the orchestrator's list of leads is `.claude/agent-factory/leads.json`, not a
+  `leads/` folder.
+- **Silent monitor:** in a non-factory session the monitor stays alive and prints nothing, rather
+  than exiting.
 
 ## Plugin layout (proposal; the builder may refine)
 
@@ -468,7 +533,7 @@ Scripts are Node ≥ 22 ES modules with no dependencies, like `nrvo-dev`'s, and 
   - the settings library
   - the monitor's loop, against a fake Factory HTTP server: printing once, re-nudging, backoff,
     heartbeat, silent exit without a `.local.md`
-  - the launcher, with fake `tmux`, `git` and Factory: worktree, `.local.md`, settings,
+  - the launcher, with fake `tmux`, `git` and Factory: the cache, the lead's clone, `.local.md`, settings,
     `.git/info/exclude`, no key on argv
   - the credential helper
   - both hooks

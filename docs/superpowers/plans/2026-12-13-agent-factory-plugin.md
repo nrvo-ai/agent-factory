@@ -60,19 +60,22 @@ task. The service it talks to is
 - **Limits.**
   - `max_leads` defaults to 3. The feature name is kebab-case, matches
     `^[a-z0-9][a-z0-9-]{0,40}$`, and the label is `lead:<feature>`.
-  - tmux session `af-<feature>`. Worktree `<clone>/.claude/worktrees/af-<feature>`. Branch
-    `feat/<feature>`.
-  - `clones_dir` defaults to `~/.agent-factory/repos`. A clone lives at
-    `<clones_dir>/<owner>/<repo>`.
+  - tmux session `af-<feature>`. Branch `feat/<feature>`.
+  - `clones_dir` defaults to `~/.agent-factory/repos`. The factory's bare cache lives at
+    `<clones_dir>/<owner>/<repo>.git` (only the launcher writes it; never gc'd or pruned). Each
+    lead has its own clone at `<clones_dir>/<owner>/<repo>/af-<feature>`, borrowing the cache's
+    objects (`git clone --shared`). (Ruling R16 replaced the earlier shared clone plus worktree.)
 - **Never on a command line.** Agent keys, the Factory token and GitHub tokens never appear on a
   command line (argv), in git, in PR text or in logs.
-- **Lead settings** (`<worktree>/.claude/settings.local.json`):
+- **Lead settings** (`<leadDir>/.claude/settings.local.json`):
   - sandbox `enabled: true`, `autoAllowBashIfSandboxed: true`
   - `excludedCommands: ["docker *", "docker compose *"]`
   - `network.allowedDomains`: `github.com`, `api.github.com`, `*.githubusercontent.com`,
     `registry.npmjs.org`, the Factory host, plus the repo file's `allowed_domains`
-  - `filesystem.allowWrite`: the clone's `.git` folder and the npm cache folder
-  - `permissions.deny: ["Bash(git push --force*)", "Bash(gh pr merge*)", "Bash(gh pr ready*)"]`
+  - `filesystem.allowWrite`: the npm cache folder (the lead's clone is its working folder)
+  - `filesystem.denyRead`: the person's git and gh credential files and config
+  - `permissions.deny`: `Bash(git push --force*)`, `Bash(gh pr merge*)`, `Bash(gh pr ready*)`,
+    the same for the `gh-factory` wrapper, and `Read(…)` rules for the person's credential files
 - **Factory error codes** the scripts branch on: `not_found`, `conflict`, `bad_request`,
   `unavailable`, `forbidden`, `unauthenticated`. The RPC envelope is
   `{ ok: true, data } | { ok: false, error: { code, message } }`.
@@ -89,7 +92,7 @@ task. The service it talks to is
 2. **The same unacked message comes back on every `inbox.wait`.** The session isn't woken every
    55 s for it; only once, then again after 10 min. Pinned in Task 4 (`prints a message once,
    then nudges after 10 minutes`).
-3. **A feature name collides with an existing label, worktree or tmux session.** The launcher
+3. **A feature name collides with an existing label, lead folder or tmux session.** The launcher
    picks `-2`, `-3` instead of failing or clobbering. Pinned in Task 6 (`picks a free suffix`).
 4. **The person's own git credentials are configured globally** (`credential.helper` in
    `~/.gitconfig`). A factory clone still never uses them. Pinned in Task 6 (`factory clone
@@ -311,13 +314,14 @@ task. The service it talks to is
   - On `get` for host `github.com`: print `username=x-access-token` and `password=<token>`.
   - Ignore `store` and `erase`.
   - On any error, print nothing and exit 0, so git falls through and fails.
-  - The worktree is `process.cwd()`. git runs helpers in the repo.
+  - The lead's folder is `process.cwd()`. git runs helpers in the repo.
 - **`gh-factory <dataDir> -- <gh args…>`:** runs `gh` with `GH_TOKEN` set in its environment,
   never as an argument. Passes the exit code through.
 
 - [ ] **Step 1: Write the failing tests** (a temp git repo, plus a fake Factory):
   - `mints and caches a token at the per-worktree git dir with 0600`: in a real `git worktree`,
-    the cache lands under `.git/worktrees/<name>/`
+    the cache lands under `.git/worktrees/<name>/`. (Leads now have their own clone, so in use
+    the cache is `<leadDir>/.git/agent-factory-token`; `rev-parse --git-dir` covers both.)
   - `reuses a cached token with more than 10 minutes left; refreshes otherwise`
   - `the credential helper answers get for github.com only`
   - `the credential helper prints nothing on not_found`
@@ -340,66 +344,71 @@ task. The service it talks to is
 **Interfaces:**
 - Consumes: Tasks 2, 3 and 5. The helper path is `<pluginRoot>/scripts/git-credential-factory`.
 - **Produces, in `scripts/lib/lead-settings.mjs`:**
-  `leadSettings({ factoryHost, cloneGitDir, extraDomains }) → object`, the settings JSON from the
+  `leadSettings({ factoryHost, extraDomains, home? }) → object`, the settings JSON from the
   Global Constraints.
 - **Produces, in `scripts/launch-lead.mjs`:**
-  `async launchLead({ orchestratorDir, cardId, feature, pluginRoot, dataDir, exec?, rpcImpl?, home? }) → { leadId, label, worktree, tmuxSession }`.
+  `async launchLead({ orchestratorDir, cardId, feature, pluginRoot, dataDir, exec?, rpcImpl?, home? }) → { leadId, label, worktree, tmuxSession }`
+  (`worktree` is the lead's folder, `<clones_dir>/<owner>/<repo>/af-<feature>`).
   The CLI form is `node launch-lead.mjs <orchestratorDir> <cardId> <feature>`. It prints the
   result as JSON (no key) and exits 1 with a message on failure.
 - **Steps, in order:**
   1. **Card and orchestrator.** Read the orchestrator file; `cards.get { cardId }`.
   2. **Free feature name.** Pick the first of `feature`, `feature-2`, `feature-3`, … that has no
-     existing worktree folder and no tmux session.
+     existing lead folder and no tmux session.
   3. **Register.** `leads.register` with `orchestrator`, `cardId`, `feature`,
      `branch: feat/<feature>`, `host`, `tmuxSession: af-<feature>`, and `prNumber` when the
      card's source is `pr`. On a `conflict` about the label, move to the next suffix (max 5).
-  4. **Factory clone.** At `<clones_dir>/<owner>/<repo>`: `git init`, the remote
-     `https://github.com/<repo>.git`, and in the clone's local config `credential.helper` set to
-     `""` and then `!node <helper> <dataDir>`. Run `git fetch` and every later git command with
-     `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1`, so global helpers never run.
-     - **The first fetch needs a lead to exist,** because the helper reads the lead file. Write
-       the lead's `.local.md` into a temp folder first, and run the fetch with
-       `GIT_DIR`/`-C` pointing at that folder.
-     - Builder's choice: whatever makes the first fetch authenticate as the lead, and is tested.
-  5. **Worktree.** `git worktree add <clone>/.claude/worktrees/af-<feature>` on `feat/<feature>`,
-     from `origin/<default>` (or the PR's head branch for adoption).
+  4. **Factory cache** (as built, ruling R16). At `<clones_dir>/<owner>/<repo>.git`: a bare repo,
+     created on first use. Mint the lead's token with `github.token`, then `ls-remote` (default
+     branch; the PR's head branch for adoption) and `fetch --prune --no-auto-gc` into it. Every
+     launcher git call runs with `GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1`, no hooks,
+     no fsmonitor, no credential helper, https only, and the token as an `http.extraHeader` in
+     `GIT_CONFIG_*` environment variables (ruling R9), never on argv or in a config file.
+  5. **The lead's own clone.** `git clone --shared --no-checkout <cache> <clones_dir>/<owner>/<repo>/af-<feature>`,
+     then in its local config: the remote `https://github.com/<repo>.git`, `user.name`
+     `agent-factory[bot]`, `credential.helper` set to `""` and then `!node <helper> <dataDir>`,
+     and a checkout of `feat/<feature>` from `origin/<default>` (or the PR's head branch for
+     adoption). After this the launcher never runs git in the lead's clone again.
   6. **Lead files.**
-     - Write the lead's `.local.md` (spec fields; `status: planning`) and
+     - Write the lead's `.local.md` (spec fields plus `default_branch`; `status: planning`) and
        `.claude/settings.local.json` (`leadSettings`).
-     - Add `.claude/*.local.md` and `.claude/settings.local.json` to `<clone>/.git/info/exclude`.
-     - Add the lead's worktree path to `<orchestratorDir>/.claude/agent-factory/leads.json`.
-  7. **tmux.** `tmux new-session -d -s af-<feature> -c <worktree> claude --permission-mode auto "You are a factory lead. Run /agent-factory:lead."`
-     Builder: verify that the positional prompt works after `--permission-mode` in a scratch
-     run. If it doesn't, send the prompt with `tmux send-keys` once the input box appears, and
-     record which in the report.
-- **Also produces** `async relaunchLead({ worktree, exec?, now? }) → { tmuxSession, relaunched: boolean, crashedTwice: boolean }`.
-  CLI: `node launch-lead.mjs --relaunch <worktree>`.
+     - Add `.claude/*.local.md` and `.claude/settings.local.json` to `<leadDir>/.git/info/exclude`.
+     - Add the lead's folder to `<orchestratorDir>/.claude/agent-factory/leads.json`.
+     - Make sure Claude Code trusts the lead's folder (`trust_clones`), or block the card with
+       "trust needed".
+  7. **tmux.** `tmux new-session -d -s af-<feature> -c <leadDir> env … claude --permission-mode auto "You are a factory lead. Run /agent-factory:lead."`
+     (`env …` removes the person's credentials and sets `GIT_CONFIG_GLOBAL=/dev/null`,
+     `GIT_CONFIG_NOSYSTEM=1` and an empty `GH_CONFIG_DIR`.) Verified: the positional prompt works
+     after `--permission-mode`.
+- **Also produces** `async relaunchLead({ worktree, orchestratorDir, pluginRoot, dataDir, exec?, rpcImpl?, home?, now?, nudge? }) → { tmuxSession, relaunched: boolean, crashedTwice: boolean }`
+  (`worktree` is the lead's folder). CLI: `node launch-lead.mjs --relaunch [--nudge] <orchestratorDir> <leadDir>`.
   - Appends `now` to `relaunches` (a list of ISO times) in the lead's `.local.md`.
   - If two relaunches fall within the last hour, it returns `crashedTwice: true` without
     starting anything. The orchestrator skill then moves the card to blocked with the reason
-    `lead crashed twice; see <host>:<worktree>`.
+    `lead crashed twice; see <host>:<leadDir>`.
   - Otherwise it starts
-    `tmux new-session -d -s <tmux_session> -c <worktree> claude --continue --permission-mode auto`.
+    `tmux new-session -d -s <tmux_session> -c <leadDir> env … claude --continue --permission-mode auto`.
   - Test: `relaunch continues the session, and refuses after two relaunches within an hour`.
 - `exec(cmd, args, opts) → {stdout}` is injectable. Tests pass a recorder plus a real git in a
   temp folder, and a fake tmux.
 
 - [ ] **Step 1: Write the failing tests** (a temp folder as HOME, a bare repo as "GitHub" via
   `url.<bare>.insteadOf` in the test only, a fake Factory and a fake tmux):
-  - `creates the clone, worktree, lead file, settings and exclude, and starts tmux`: assert the
+  - `creates the cache, the lead's clone, lead file, settings and exclude, and starts tmux`: assert the
     file contents and the tmux argv
   - `no key or token appears in any argv`: scan every recorded exec call for the key and token
     strings
   - `factory clone ignores global credential helpers`: a HOME `.gitconfig` with a recording
     helper is never invoked
-  - `picks a free suffix`: an existing `af-csv-export` worktree means `csv-export-2`; a label
+  - `picks a free suffix`: an existing `af-csv-export` lead folder means `csv-export-2`; a label
     `conflict` from Factory means the next suffix
   - `adopting a PR registers with prNumber and checks out the PR branch`
   - `lead settings deny force-push, merge and ready, and allow the Factory host`
 - [ ] **Step 2: Run:** `node --test test/launch-lead.test.mjs`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run again.** Expected: PASS.
-- [ ] **Step 5: Commit:** `Plugin: launch a lead in its own worktree and tmux session`.
+- [ ] **Step 5: Commit:** `Plugin: launch a lead in its own worktree and tmux session`. (The
+  first commit's subject; the own-clone layout came in fix round 3, `9c789ba`.)
 
 ---
 
@@ -469,7 +478,7 @@ task. The service it talks to is
 - Consumes everything above. The MCP tool names are the Factory op names with `_`
   (`cards_claim`, `inbox_wait`, …).
 - **`status.mjs <orchestratorDir> <dataDir>`:** prints one line per lead in `leads.json`:
-  `<feature>  <lane>  tmux:<alive|gone>  seen:<age>  <worktree>`. It uses `cards.get` and
+  `<feature>  <lane>  tmux:<alive|gone>  seen:<age>  <leadDir>`. It uses `cards.get` and
   `tmux has-session`.
 - **`stop.mjs <orchestratorDir>`:** for each lead, sets `status: stopping` in its `.local.md`,
   then sends `C-c` and `"Stop now: commit your work and follow the stop steps in /agent-factory:lead."`
