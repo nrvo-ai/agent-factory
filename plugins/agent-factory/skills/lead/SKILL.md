@@ -40,8 +40,9 @@ GitHub comments and the card's lane.
   plain `gh`: plain `gh` has no login here. Plain `git` works: your clone's credential helper gets
   the factory's token. Never call `github_token`, never print, write or log a token, and never use
   the person's own login.
-  If a GitHub token is refused because the repository is not protected, block the card with that
-  message and stop; don't retry.
+  If git or `GH` fails because Factory refused a token: with "could not confirm", wait a minute
+  and try once more; if refused as "not protected" (or again), block the card with the message
+  and stop.
 - **Keys stay out of shell commands.** Read your id and key from `STATE` and pass them only as
   Factory MCP tool arguments (`lead: { leadId, key }` or `agent: { leadId, key }`).
 - **Stay in your clone.** Work only inside `LEAD`. Never touch the factory cache

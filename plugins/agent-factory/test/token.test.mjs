@@ -141,7 +141,7 @@ test('the credential helper prints nothing on not_found', async () => {
   }
 });
 
-const REFUSAL = 'o/r is not protected: no ruleset on main. Add a ruleset on its default branch that requires at least one approving review and that the Factory App cannot bypass.';
+const REFUSAL = 'o/r is not protected: no ruleset on main. Add a ruleset on its default branch that requires at least one approving review, dismisses stale approvals (or requires approval of the last push), and that the Factory App cannot bypass.';
 
 test("the credential helper prints Factory's message when the token is forbidden, and still exits 0", async () => {
   const f = await startFakeFactory({ 'github.token': () => ({ error: { code: 'forbidden', message: REFUSAL } }) });

@@ -763,7 +763,7 @@ for (const [name, handlers] of [
 
 test("launch blocks the card with Factory's reason when github.token is forbidden", async () => {
   const s = await setup();
-  const message = 'o/r is not protected: no ruleset on main. Add a ruleset on its default branch that requires at least one approving review and that the Factory App cannot bypass.';
+  const message = 'o/r is not protected: no ruleset on main. Add a ruleset on its default branch that requires at least one approving review, dismisses stale approvals (or requires approval of the last push), and that the Factory App cannot bypass.';
   s.f.setHandler('github.token', () => ({ error: { code: 'forbidden', message } }));
   try {
     await assert.rejects(launch(s), (e) => e.message.includes(message) && /blocked/.test(e.message) && !/launch failed/.test(e.message));
