@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // PreToolUse guard (Bash): in a repo whose `.claude/agent-factory.md` sets `follow_ups: issues`,
-// `gh pr create` / `gh pr edit` bodies must list follow-ups as issue links, so deferred work is
+// `gh pr create` / `gh pr edit` bodies (also through gh-factory) must list follow-ups as issue links, so deferred work is
 // tracked instead of buried in PR prose.
 // A "## Follow-ups" section passes when it is empty, says "None", or every bullet references an
 // issue (#123, owner/repo#123 or an issues URL). Exit 2 blocks the call; stderr is the reason.
@@ -21,7 +21,8 @@ try {
 } catch {
   process.exit(0);
 }
-if (!/\bgh\s+pr\s+(create|edit)\b/.test(command)) process.exit(0);
+// Plain gh, or the lead's wrapper: `gh-factory <dataDir> -- pr create …`.
+if (!/\bgh(?:-factory\S*\s+\S+\s+--)?\s+pr\s+(create|edit)\b/.test(command)) process.exit(0);
 
 // Scope: only repos that opt in.
 if (readRepoFile(cwd)?.follow_ups !== 'issues') process.exit(0);

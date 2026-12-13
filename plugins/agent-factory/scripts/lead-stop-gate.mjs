@@ -5,7 +5,13 @@
 // other session, unreadable input and non-git folders exit 0 silently.
 //
 // Block = JSON `{"decision":"block","reason":...}` on stdout, exit 0. Loop guard: `gate_blocks` in
-// the state file. At 2 the lead may stop, with `status: blocked`. A pass resets it to 0.
+// the state file. At 2 the lead may stop, with `status: blocked` and the counter back at 0. A pass
+// resets it to 0.
+//
+// A lead that has finished (`status` done, stopped or parked) cannot end its own tmux session: its
+// shell is sandboxed away from the tmux socket, and the model cannot type /exit. So when such a
+// lead stops, this hook (which runs outside the sandbox) ends the tmux session holding this
+// process's pane, `$TMUX_PANE`, but only when that session is the one the lead file names.
 
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -13,6 +19,7 @@ import { readAgent } from './lib/agent.mjs';
 import { readSettings, writeSettings } from './lib/settings.mjs';
 
 const MAX_BLOCKS = 2;
+const EXIT_STATES = ['done', 'stopped', 'parked'];
 const REASON =
   'Commits after the end review: run the end review, or move the card to blocked with cards_move and set status: blocked.';
 
@@ -25,6 +32,10 @@ try {
   if (typeof cwd !== 'string' || !existsSync(cwd)) process.exit(0);
   const agent = readAgent(cwd);
   if (agent?.role !== 'lead') process.exit(0);
+  if (EXIT_STATES.includes(agent.data.status)) {
+    endOwnSession(agent.data.tmux_session);
+    process.exit(0);
+  }
   if (!['building', 'reviewing'].includes(agent.data.status)) process.exit(0);
 
   const git = (...args) =>
@@ -62,11 +73,25 @@ try {
     process.exit(0);
   }
   if (blocks >= MAX_BLOCKS) {
-    writeSettings(agent.file, { ...data, status: 'blocked' }, body);
+    writeSettings(agent.file, { ...data, status: 'blocked', gate_blocks: 0 }, body);
     process.exit(0);
   }
   writeSettings(agent.file, { ...data, gate_blocks: blocks + 1 }, body);
   process.stdout.write(`${JSON.stringify({ decision: 'block', reason: REASON })}\n`);
 } catch {
   process.exit(0);
+}
+
+// Ends the tmux session of this process's pane when it is `session`. Never throws.
+function endOwnSession(session) {
+  const pane = process.env.TMUX_PANE;
+  if (!pane || typeof session !== 'string' || !/^af-[a-z0-9][a-z0-9-]{0,40}$/.test(session)) return;
+  const tmux = (...args) =>
+    execFileSync('tmux', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000 }).trim();
+  try {
+    if (tmux('display-message', '-p', '-t', pane, '#{session_name}') !== session) return;
+    tmux('kill-session', '-t', pane);
+  } catch {
+    // No tmux, or the session is already gone.
+  }
 }

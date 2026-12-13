@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readSettings } from '../scripts/lib/settings.mjs';
@@ -113,4 +113,70 @@ test('stop gate blocks commits after end_reviewed, then lets go on the second bl
   assert.equal(hook(stopGate, { cwd: dir }).stdout, '');
   assert.equal(state(dir).gate_blocks, 0);
   assert.notEqual(reviewed, head);
+});
+
+test('stop gate resets gate_blocks in the same write that sets status blocked', () => {
+  const dir = leadRepo('status: building\ngate_blocks: 2\n');
+  commit(dir);
+  const r = hook(stopGate, { cwd: dir, stop_hook_active: true });
+  assert.equal(r.stdout, '');
+  assert.equal(state(dir).status, 'blocked');
+  assert.equal(state(dir).gate_blocks, 0);
+});
+
+// A fake tmux on PATH that logs its argv and names `session` as the pane's session.
+function fakeTmuxPath(session) {
+  const bin = mkdtempSync(join(tmpdir(), 'af-bin-'));
+  const log = join(bin, 'log');
+  writeFileSync(
+    join(bin, 'tmux'),
+    `#!/bin/sh\necho "$@" >> '${log}'\ncase "$1" in display-message) echo '${session}';; esac\nexit 0\n`,
+    { mode: 0o755 },
+  );
+  return { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMUX_PANE: '%7' }, log };
+}
+const hookWithEnv = (script, input, env) =>
+  spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env });
+const logLines = (log) => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []);
+
+test('stop gate ends the lead\'s own tmux session once it is done, stopped or parked', () => {
+  for (const status of ['done', 'stopped', 'parked']) {
+    const dir = leadRepo(`status: ${status}\ntmux_session: af-x\n`);
+    const t = fakeTmuxPath('af-x');
+    const r = hookWithEnv(stopGate, { cwd: dir }, t.env);
+    assert.equal(r.status, 0);
+    assert.equal(r.stdout, '');
+    assert.deepEqual(logLines(t.log), ['display-message -p -t %7 #{session_name}', 'kill-session -t %7']);
+  }
+});
+
+test('stop gate never ends a session that is not the lead\'s own, or a lead still working', () => {
+  // The pane's session is another one than the lead file names.
+  let dir = leadRepo('status: done\ntmux_session: af-x\n');
+  let t = fakeTmuxPath('af-other');
+  hookWithEnv(stopGate, { cwd: dir }, t.env);
+  assert.deepEqual(logLines(t.log), ['display-message -p -t %7 #{session_name}']);
+  // A lead in review goes idle, it doesn't exit.
+  dir = leadRepo('status: in_review\ntmux_session: af-x\n');
+  t = fakeTmuxPath('af-x');
+  hookWithEnv(stopGate, { cwd: dir }, t.env);
+  assert.deepEqual(logLines(t.log), []);
+  // Outside tmux nothing is asked.
+  dir = leadRepo('status: done\ntmux_session: af-x\n');
+  t = fakeTmuxPath('af-x');
+  const { TMUX_PANE, ...noPane } = t.env;
+  hookWithEnv(stopGate, { cwd: dir }, noPane);
+  assert.deepEqual(logLines(t.log), []);
+});
+
+test('follow-ups check also covers pr create through gh-factory', () => {
+  const dir = repoWith('---\nfollow_ups: issues\n---\n');
+  const viaWrapper = (body) => ({
+    cwd: dir,
+    tool_input: { command: `"/plugin/scripts/gh-factory" "/data" -- pr create --draft --title t --body "${body}"` },
+  });
+  const bad = hook(followUps, viaWrapper('## Follow-ups\n- do it later'));
+  assert.equal(bad.status, 2);
+  assert.match(bad.stderr, /do it later/);
+  assert.equal(hook(followUps, viaWrapper('## Follow-ups\n- #123 do it later')).status, 0);
 });

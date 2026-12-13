@@ -1,0 +1,64 @@
+// Stops every running lead this orchestrator launched on this machine:
+//   node stop.mjs <orchestratorDir>
+// For each lead in the index whose tmux session is running: `status: stopping` in its lead file
+// (so the stop gate lets it stop), then C-c and the stop prompt through tmux send-keys. The lead
+// then follows the stop steps of /agent-factory:lead. Cards stay where they are. The orchestrator
+// file gets `stopped_at`, so the orchestrator relaunches nothing until /agent-factory:orchestrate
+// runs again. Prints how many leads were stopped.
+
+import { execFile } from 'node:child_process';
+import { join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { STATE_FILE } from './lib/agent.mjs';
+import { readLead, readLeadsIndex } from './lib/leads-index.mjs';
+import { readSettings, writeSettings } from './lib/settings.mjs';
+
+export const STOP_PROMPT = 'Stop now: commit your work and follow the stop steps in /agent-factory:lead.';
+
+const execFileP = promisify(execFile);
+const defaultExec = (cmd, args) => execFileP(cmd, args, { encoding: 'utf8' });
+
+export async function stopLeads({ orchestratorDir, exec = defaultExec, now = Date.now() }) {
+  const orcFile = join(orchestratorDir, STATE_FILE);
+  const orc = readSettings(orcFile);
+  if (orc?.data?.role === 'orchestrator') writeSettings(orcFile, { ...orc.data, stopped_at: new Date(now).toISOString() }, orc.body);
+
+  let stopped = 0;
+  const notRunning = [];
+  for (const dir of readLeadsIndex(orchestratorDir)) {
+    const lead = readLead(dir);
+    if (!lead) continue;
+    const target = `=${lead.tmuxSession}:`;
+    try {
+      await exec('tmux', ['has-session', '-t', `=${lead.tmuxSession}`]);
+    } catch {
+      notRunning.push(lead.feature);
+      continue;
+    }
+    // Re-read so a write the lead made meanwhile is kept.
+    const current = readLead(dir) ?? lead;
+    writeSettings(current.file, { ...current.data, status: 'stopping' }, current.body);
+    await exec('tmux', ['send-keys', '-t', target, 'C-c']);
+    await exec('tmux', ['send-keys', '-t', target, '-l', STOP_PROMPT]);
+    await exec('tmux', ['send-keys', '-t', target, 'Enter']);
+    stopped += 1;
+  }
+  return { stopped, notRunning };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const [orchestratorDir] = process.argv.slice(2);
+  if (!orchestratorDir) {
+    console.error('usage: stop.mjs <orchestratorDir>');
+    process.exit(1);
+  }
+  try {
+    const { stopped, notRunning } = await stopLeads({ orchestratorDir: resolve(orchestratorDir) });
+    console.log(`Stopped ${stopped} lead${stopped === 1 ? '' : 's'}.`);
+    if (notRunning.length) console.log(`Not running: ${notRunning.join(', ')}`);
+  } catch (e) {
+    console.error(`stop: ${e?.message ?? e}`);
+    process.exit(1);
+  }
+}

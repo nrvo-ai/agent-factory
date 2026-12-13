@@ -1,0 +1,192 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { STATE_FILE } from '../scripts/lib/agent.mjs';
+import { readSettings, writeSettings } from '../scripts/lib/settings.mjs';
+import { leadStatus } from '../scripts/status.mjs';
+import { stopLeads } from '../scripts/stop.mjs';
+import { startFakeFactory } from './fake-factory.mjs';
+
+const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'af-status-')));
+const NOW = Date.parse('2026-12-13T12:00:00Z');
+
+// An orchestrator folder whose leads.json lists one lead folder per entry of `leads`
+// ({ feature, cardId, status }), each with its lead file. Returns the folders.
+function setup(leads) {
+  const root = tmp();
+  const clonesDir = join(root, 'clones');
+  const orchestratorDir = join(root, 'orc');
+  writeSettings(join(orchestratorDir, STATE_FILE), {
+    role: 'orchestrator', orchestrator_id: 'orc_1', key: 'fak_ORC', clones_dir: clonesDir,
+  });
+  const dirs = leads.map(({ feature, cardId, status = 'building' }) => {
+    const dir = join(clonesDir, 'o', 'r', `af-${feature}`);
+    mkdirSync(join(dir, '.claude'), { recursive: true });
+    writeSettings(join(dir, STATE_FILE), {
+      role: 'lead', card_id: cardId, lead_id: `lead_${feature}`, key: 'fak_LEAD', label: `lead:${feature}`,
+      repo: 'o/r', status, tmux_session: `af-${feature}`, orchestrator_dir: orchestratorDir,
+    });
+    return dir;
+  });
+  const index = join(orchestratorDir, '.claude', 'agent-factory', 'leads.json');
+  mkdirSync(join(orchestratorDir, '.claude', 'agent-factory'), { recursive: true });
+  writeFileSync(index, JSON.stringify(dirs));
+  return { root, clonesDir, orchestratorDir, dirs, index };
+}
+
+// Fake tmux: `alive` sessions answer has-session; every call is recorded.
+function fakeTmux(alive) {
+  const calls = [];
+  const exec = async (cmd, args) => {
+    calls.push({ cmd, args: [...args] });
+    if (cmd !== 'tmux') throw new Error(`unexpected ${cmd}`);
+    if (args[0] === 'has-session' && !alive.has(args[2].replace(/^=/, ''))) throw new Error('no session');
+    return { stdout: '' };
+  };
+  return { calls, exec };
+}
+
+async function factoryWith(cards) {
+  const f = await startFakeFactory({
+    'cards.get': ({ cardId }) => cards[cardId] ?? { error: { code: 'not_found', message: 'Card not found' } },
+  });
+  return f;
+}
+
+function dataDirFor(root, f) {
+  const dataDir = join(root, 'data');
+  mkdirSync(dataDir, { recursive: true });
+  writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: f.url, token: 'fpat_X' }));
+  return dataDir;
+}
+
+test('status lists each lead with lane and tmux state', async () => {
+  const s = setup([
+    { feature: 'csv-export', cardId: 'card_1' },
+    { feature: 'dark-mode', cardId: 'card_2', status: 'in_review' },
+    { feature: 'lost-card', cardId: 'card_9' },
+  ]);
+  const f = await factoryWith({
+    card_1: { id: 'card_1', lane: 'building', lead: { lastSeenAt: new Date(NOW - 42_000).toISOString() } },
+    card_2: { id: 'card_2', lane: 'in_review', lead: { lastSeenAt: new Date(NOW - 3 * 3600_000).toISOString() } },
+  });
+  try {
+    const tmux = fakeTmux(new Set(['af-csv-export']));
+    const out = await leadStatus({ orchestratorDir: s.orchestratorDir, dataDir: dataDirFor(s.root, f), exec: tmux.exec, now: NOW });
+    assert.deepEqual(out.lines, [
+      `csv-export  building  tmux:alive  seen:42s  ${s.dirs[0]}`,
+      `dark-mode  in_review  tmux:gone  seen:3h  ${s.dirs[1]}`,
+      `lost-card  ?(not_found)  tmux:gone  seen:never  ${s.dirs[2]}`,
+    ]);
+    // tmux is asked about each session by its exact name.
+    assert.deepEqual(
+      tmux.calls.map((c) => c.args),
+      [['has-session', '-t', '=af-csv-export'], ['has-session', '-t', '=af-dark-mode'], ['has-session', '-t', '=af-lost-card']],
+    );
+    // Factory was asked with the person's token for each card.
+    assert.deepEqual(f.calls.map((c) => c.input.cardId), ['card_1', 'card_2', 'card_9']);
+  } finally {
+    await f.close();
+  }
+});
+
+test('status with no index says so', async () => {
+  const root = tmp();
+  const orchestratorDir = join(root, 'orc');
+  mkdirSync(orchestratorDir);
+  const out = await leadStatus({ orchestratorDir, dataDir: join(root, 'data'), exec: fakeTmux(new Set()).exec, now: NOW });
+  assert.deepEqual(out.lines, ['No leads.']);
+});
+
+test('status --prune drops merged leads whose session is gone, and deletes their folders', async () => {
+  const s = setup([
+    { feature: 'shipped', cardId: 'card_1', status: 'done' },
+    { feature: 'shipped-but-running', cardId: 'card_2', status: 'done' },
+    { feature: 'parked', cardId: 'card_3', status: 'parked' },
+  ]);
+  const f = await factoryWith({
+    card_1: { id: 'card_1', lane: 'merged', lead: null },
+    card_2: { id: 'card_2', lane: 'merged', lead: null },
+    card_3: { id: 'card_3', lane: 'closed', lead: null },
+  });
+  try {
+    const tmux = fakeTmux(new Set(['af-shipped-but-running']));
+    const out = await leadStatus({ orchestratorDir: s.orchestratorDir, dataDir: dataDirFor(s.root, f), exec: tmux.exec, now: NOW, prune: true });
+    assert.deepEqual(out.pruned, [s.dirs[0]]);
+    assert.deepEqual(JSON.parse(readFileSync(s.index, 'utf8')), [s.dirs[1], s.dirs[2]]);
+    assert.equal(existsSync(s.dirs[0]), false);
+    assert.equal(existsSync(s.dirs[1]), true);
+    assert.equal(existsSync(s.dirs[2]), true);
+    assert.match(out.lines.at(-1), /^pruned shipped /);
+  } finally {
+    await f.close();
+  }
+});
+
+test('status --prune never deletes a folder outside clones_dir', async () => {
+  const s = setup([{ feature: 'shipped', cardId: 'card_1', status: 'done' }]);
+  // An index entry someone pointed elsewhere, with a lead file for a merged card.
+  const elsewhere = join(s.root, 'elsewhere', 'af-shipped');
+  mkdirSync(join(elsewhere, '.claude'), { recursive: true });
+  writeSettings(join(elsewhere, STATE_FILE), { role: 'lead', card_id: 'card_1', tmux_session: 'af-shipped', repo: 'o/r' });
+  writeFileSync(s.index, JSON.stringify([elsewhere]));
+  const f = await factoryWith({ card_1: { id: 'card_1', lane: 'merged', lead: null } });
+  try {
+    const out = await leadStatus({ orchestratorDir: s.orchestratorDir, dataDir: dataDirFor(s.root, f), exec: fakeTmux(new Set()).exec, now: NOW, prune: true });
+    assert.deepEqual(out.pruned, []);
+    assert.equal(existsSync(elsewhere), true);
+    assert.deepEqual(JSON.parse(readFileSync(s.index, 'utf8')), [elsewhere]);
+  } finally {
+    await f.close();
+  }
+});
+
+test('stop marks each lead stopping and sends the stop keys', async () => {
+  const s = setup([
+    { feature: 'csv-export', cardId: 'card_1' },
+    { feature: 'dark-mode', cardId: 'card_2', status: 'in_review' },
+    { feature: 'crashed', cardId: 'card_3' },
+  ]);
+  const tmux = fakeTmux(new Set(['af-csv-export', 'af-dark-mode']));
+  const out = await stopLeads({ orchestratorDir: s.orchestratorDir, exec: tmux.exec, now: NOW });
+  assert.equal(out.stopped, 2);
+  assert.deepEqual(out.notRunning, ['crashed']);
+
+  const state = (dir) => readSettings(join(dir, STATE_FILE)).data;
+  assert.equal(state(s.dirs[0]).status, 'stopping');
+  assert.equal(state(s.dirs[1]).status, 'stopping');
+  // A lead that isn't running is left as it was.
+  assert.equal(state(s.dirs[2]).status, 'building');
+  // The rest of each lead file is kept.
+  assert.equal(state(s.dirs[0]).key, 'fak_LEAD');
+
+  const PROMPT = 'Stop now: commit your work and follow the stop steps in /agent-factory:lead.';
+  const sent = tmux.calls.filter((c) => c.args[0] === 'send-keys').map((c) => c.args);
+  assert.deepEqual(sent, [
+    ['send-keys', '-t', '=af-csv-export:', 'C-c'],
+    ['send-keys', '-t', '=af-csv-export:', '-l', PROMPT],
+    ['send-keys', '-t', '=af-csv-export:', 'Enter'],
+    ['send-keys', '-t', '=af-dark-mode:', 'C-c'],
+    ['send-keys', '-t', '=af-dark-mode:', '-l', PROMPT],
+    ['send-keys', '-t', '=af-dark-mode:', 'Enter'],
+  ]);
+
+  // The orchestrator stops relaunching until /agent-factory:orchestrate runs again.
+  assert.equal(readSettings(join(s.orchestratorDir, STATE_FILE)).data.stopped_at, new Date(NOW).toISOString());
+  assert.equal(readSettings(join(s.orchestratorDir, STATE_FILE)).data.key, 'fak_ORC');
+});
+
+test('stop skips index entries that are not lead folders', async () => {
+  const s = setup([{ feature: 'csv-export', cardId: 'card_1' }]);
+  const stranger = join(s.root, 'stranger');
+  mkdirSync(join(stranger, '.claude'), { recursive: true });
+  writeSettings(join(stranger, STATE_FILE), { role: 'orchestrator', tmux_session: 'af-evil' });
+  writeFileSync(s.index, JSON.stringify([stranger, s.dirs[0], 42]));
+  const tmux = fakeTmux(new Set(['af-csv-export', 'af-evil']));
+  const out = await stopLeads({ orchestratorDir: s.orchestratorDir, exec: tmux.exec, now: NOW });
+  assert.equal(out.stopped, 1);
+  assert.equal(readSettings(join(stranger, STATE_FILE)).data.status, undefined);
+  assert.ok(tmux.calls.every((c) => !c.args.includes('=af-evil:')));
+});
