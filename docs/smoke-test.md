@@ -181,7 +181,7 @@ approving review.
    - `tmux ls` shows `af-<feature>`.
 4. `tmux attach -t af-<feature>`, and watch without typing.
    - Expect: a draft PR labelled `lead:<feature>`, opened by the App's bot, with commits by
-     `agent-factory[bot]`. The card moves to Building.
+     the App's bot account (`<app-slug>[bot]`). The card moves to Building.
    - Then a plan in the PR body, a build, tests, the end review, the feature report, and the
      card in In review.
 5. Check the lead's isolation by reading its files (don't type into its pane).

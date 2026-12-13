@@ -193,8 +193,9 @@ Your own credentials are kept away from leads:
   its Read tool.
 - **Clones.** The factory works only in its own clones. Their only git credential helper is the
   plugin's, which hands out a one-hour token scoped to that repo. Every `gh` call goes through
-  the plugin's `gh-factory` wrapper with the same token. Commits are made as
-  `agent-factory[bot]`.
+  the plugin's `gh-factory` wrapper with the same token. Commits are made as the App's bot
+  account (`<app-slug>[bot]`, with GitHub's noreply address for that account), which the launcher
+  looks up from Factory and GitHub for each new lead.
 - **Never allowed.** Deny rules refuse `gh pr merge`, `gh pr ready` and force-pushes typed as
   `git push` with `--force`, `--force-with-lease`, `-f` or a `+refspec`. They match command text,
   so another spelling (`git -C <dir> push -f`, an alias) gets past them. `gh-factory` also refuses
