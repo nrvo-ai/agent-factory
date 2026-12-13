@@ -161,6 +161,8 @@ test('creates the clone, worktree, lead file, settings and exclude, and starts t
     assert.equal(helpers.length, 2);
     assert.equal(helpers[0], '');
     assert.equal(helpers[1], `!node '${HELPER}' '${s.dataDir}'`);
+    assert.equal(git(s.clone, 'config', '--local', 'user.name'), 'agent-factory[bot]');
+    assert.equal(git(s.clone, 'config', '--local', 'user.email'), 'agent-factory@users.noreply.github.com');
 
     // The worktree is on feat/csv-export from origin/trunk.
     assert.equal(git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feat/csv-export');
@@ -210,6 +212,7 @@ test('creates the clone, worktree, lead file, settings and exclude, and starts t
     assert.equal(tmux.length, 1);
     assert.deepEqual(tmux[0].args, [
       'new-session', '-d', '-s', 'af-csv-export', '-c', worktree,
+      'env', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1',
       'claude', '--permission-mode', 'auto', 'You are a factory lead. Run /agent-factory:lead.',
     ]);
     assert.equal(s.calls.at(-1), tmux[0]);
@@ -405,20 +408,21 @@ test('relaunch continues the session, and refuses after two relaunches within an
   };
   const t0 = Date.parse('2026-12-13T10:00:00Z');
 
-  const first = await relaunchLead({ worktree, exec, now: t0 });
+  const relaunch = (now) => relaunchLead({ worktree, pluginRoot: PLUGIN_ROOT, dataDir: '/data', exec, now });
+  const first = await relaunch(t0);
   assert.deepEqual(first, { tmuxSession: 'af-x', relaunched: true, crashedTwice: false });
   const starts = () => calls.filter((c) => c.args[0] === 'new-session');
-  assert.deepEqual(starts()[0].args, ['new-session', '-d', '-s', 'af-x', '-c', worktree, 'claude', '--continue', '--permission-mode', 'auto']);
+  assert.deepEqual(starts()[0].args, ['new-session', '-d', '-s', 'af-x', '-c', worktree, 'env', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', 'claude', '--continue', '--permission-mode', 'auto']);
   assert.deepEqual(readSettings(join(worktree, STATE_FILE)).data.relaunches, ['2026-12-13T10:00:00.000Z']);
 
   // A session that is still running is left alone.
   alive = true;
-  assert.deepEqual(await relaunchLead({ worktree, exec, now: t0 + 60_000 }), { tmuxSession: 'af-x', relaunched: false, crashedTwice: false });
+  assert.deepEqual(await relaunch(t0 + 60_000), { tmuxSession: 'af-x', relaunched: false, crashedTwice: false });
   assert.equal(starts().length, 1);
   alive = false;
 
   // Second crash within the hour: nothing starts.
-  const second = await relaunchLead({ worktree, exec, now: t0 + 30 * 60_000 });
+  const second = await relaunch(t0 + 30 * 60_000);
   assert.deepEqual(second, { tmuxSession: 'af-x', relaunched: false, crashedTwice: true });
   assert.equal(starts().length, 1);
   assert.equal(readSettings(join(worktree, STATE_FILE)).data.relaunches.length, 2);
@@ -426,7 +430,7 @@ test('relaunch continues the session, and refuses after two relaunches within an
   assert.equal(readSettings(join(worktree, STATE_FILE)).data.key, LEAD_KEY);
 
   // Much later, a relaunch is allowed again.
-  const later = await relaunchLead({ worktree, exec, now: t0 + 3 * 3600_000 });
+  const later = await relaunch(t0 + 3 * 3600_000);
   assert.equal(later.relaunched, true);
   assert.equal(starts().length, 2);
 });
@@ -445,6 +449,99 @@ test('the CLI exits 1 with a message on bad input', async () => {
     const usage = await run(process.execPath, [script], { cwd: s.root, env: process.env });
     assert.equal(usage.status, 1);
     assert.match(usage.stderr, /usage/i);
+  } finally {
+    await s.f.close();
+  }
+});
+
+// The env assignments the tmux command puts in front of `claude`.
+function sessionEnv(args) {
+  const from = args.indexOf('env') + 1;
+  const to = args.indexOf('claude');
+  assert.ok(from > 0 && to > from, args.join(' '));
+  return Object.fromEntries(args.slice(from, to).map((a) => a.split(/=(.*)/s).slice(0, 2)));
+}
+
+test('the lead session ignores the person\'s git identity and url rewrites', async () => {
+  const s = await setup();
+  try {
+    // The person's global config: their name, and a rewrite of github.com to somewhere else.
+    writeFileSync(join(s.home, '.gitconfig'), '[user]\n\tname = Person\n\temail = person@example.com\n[url "/elsewhere/"]\n\tinsteadOf = https://github.com/\n');
+    const { worktree } = await launch(s);
+    const start = s.calls.find((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
+    const sessionVars = sessionEnv(start.args);
+    assert.deepEqual(sessionVars, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+
+    // git as the lead session runs it: the person's HOME, plus the session's env.
+    const env = { ...process.env, HOME: s.home, ...sessionVars };
+    for (const k of Object.keys(env)) if (/^GIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)/.test(k)) delete env[k];
+    const leadGit = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8', env }).trim();
+    leadGit('commit', '-q', '--allow-empty', '-m', 'work');
+    assert.equal(leadGit('log', '-1', '--format=%an <%ae>|%cn <%ce>'), 'agent-factory[bot] <agent-factory@users.noreply.github.com>|agent-factory[bot] <agent-factory@users.noreply.github.com>');
+    assert.equal(leadGit('ls-remote', '--get-url', 'origin'), 'https://github.com/o/r.git');
+    // Without the session's env, the person's rewrite would have applied (the check is live).
+    const personEnv = { ...env };
+    delete personEnv.GIT_CONFIG_GLOBAL;
+    delete personEnv.GIT_CONFIG_NOSYSTEM;
+    assert.equal(execFileSync('git', ['ls-remote', '--get-url', 'origin'], { cwd: worktree, encoding: 'utf8', env: personEnv }).trim(), '/elsewhere/o/r.git');
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('a failure after register blocks the card with the lead key', async () => {
+  const s = await setup();
+  s.f.setHandler('cards.move', (input) => {
+    s.moved = input;
+    return { id: input.cardId, lane: 'blocked' };
+  });
+  const realExec = s.exec;
+  s.exec = async (cmd, args, opts) => {
+    if (cmd === 'git' && args.includes('fetch')) {
+      s.calls.push({ cmd, args: [...args], opts });
+      throw new Error('fatal: unable to access the remote');
+    }
+    return realExec(cmd, args, opts);
+  };
+  try {
+    await assert.rejects(launch(s), (e) => /unable to access/.test(e.message) && /launch failed: fetching/.test(e.message) && /blocked/.test(e.message));
+    assert.deepEqual(s.moved, { agent: { leadId: 'lead_1', key: LEAD_KEY }, cardId: 'card_1', lane: 'blocked', reason: 'launch failed: fetching' });
+    assert.equal(s.calls.some((c) => c.cmd === 'tmux' && c.args[0] === 'new-session'), false);
+    for (const secret of SECRETS) assert.equal(s.moved.reason.includes(secret), false);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('a failure to block the card is reported, not thrown over the original error', async () => {
+  const s = await setup();
+  s.f.setHandler('cards.move', () => ({ error: { code: 'bad_request', message: 'nope' } }));
+  s.f.setHandler('github.token', () => ({ error: { code: 'unavailable', message: 'GitHub is down' } }));
+  try {
+    await assert.rejects(launch(s), (e) => /GitHub is down/.test(e.message) && /launch failed: getting a GitHub token/.test(e.message) && /could not block the card either: bad_request/.test(e.message));
+    assert.equal(s.f.calls.filter((c) => c.op === 'cards.move').length, 1);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('relaunch points the clone\'s credential helper at the current plugin root', async () => {
+  const s = await setup();
+  try {
+    const { worktree, tmuxSession } = await launch(s);
+    s.sessions.delete(tmuxSession);
+    const newRoot = join(s.root, 'plugin-v2');
+    const newData = join(s.root, 'data-v2');
+    const out = await relaunchLead({ worktree, pluginRoot: newRoot, dataDir: newData, exec: s.exec, now: Date.now() });
+    assert.equal(out.relaunched, true);
+    const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
+      .replace(/\n$/, '')
+      .split('\n');
+    assert.deepEqual(helpers, ['', `!node '${join(newRoot, 'scripts', 'git-credential-factory')}' '${newData}'`]);
+    // Relaunch's git calls ignore global and system config too.
+    const relaunchGit = s.calls.filter((c) => c.cmd === 'git' && c.args[1] === worktree);
+    assert.ok(relaunchGit.length > 0);
+    for (const c of relaunchGit) assert.equal(c.opts.env?.GIT_CONFIG_GLOBAL, '/dev/null');
   } finally {
     await s.f.close();
   }
