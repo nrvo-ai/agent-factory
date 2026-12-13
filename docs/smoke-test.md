@@ -393,3 +393,99 @@ lead by hand) were not run.
 - Kept: the GitHub App and its installation, factory-smoke's issue #1 and PR #2 (merged), the
   `feat/add-a-contributing-section-to-the-readme` branch on GitHub, Factory's rows in
   `factory_dev`, and the four lines added to `.env.factory`.
+
+## Part 3: confirmation run (#8, #11)
+
+### Results (2026-12-13, Claude Code 2.1.346, Sonnet 5.5, plugin at 94d4dfd)
+
+**Result: PASS.** Both fixes hold against the real dev App, and the main path ran again from an
+`@agent` issue to a merged PR with its lead exited.
+
+#### Setup used
+
+As in Part 2, with these differences:
+
+- Factory at nrvo `feat/factory-app` f63e23f, the same `.env.factory`, Postgres `factory_dev`
+  and installation 192261899. The App was already installed on `kwcantrell/factory-smoke`, so no
+  person step was needed.
+- A fresh personal access token from `tokens.create` through the dev login (with `curl` and a
+  cookie jar, not a browser). It was revoked with `tokens.revoke` at the end.
+- The orchestrator ran in `tmux -L afsmoke3` with `ANTHROPIC_MODEL=sonnet` and
+  `claude --model sonnet`. Its pane output was also logged with `tmux pipe-pane`, because Claude
+  Code's alternate screen keeps no scrollback.
+- Trust: Yes. Allow rules: Add them.
+
+#### Timeline
+
+| Time (UTC) | Event |
+|---|---|
+| 04:44:10 | `/agent-factory:orchestrate`; `orchestrator-register.mjs` at 04:44:19; idle at 04:44:52 |
+| 04:45:05 | `gh issue create` #3 "Add a short Support section to the README" |
+| 04:45:14 | Orchestrator `cards_claim` (through `orc-call.mjs`); launch at 04:45:17; `inbox_ack` at 04:45:20 |
+| 04:45:28 | Lead's first `gh-factory` call: works, with no prefix |
+| 04:45:32 | Lead's first `git push` (the empty start commit): works, with no prefix |
+| 04:45:37 | Draft PR #4 opened by `app/factory-dev-kwcantrell`, label `lead:add-a-short-support-section-to-the-readme` |
+| 04:46:08 | Build commit pushed; end review (agent-factory:code-reviewer) follows |
+| 04:46:34 | Card → In review (89 s after the issue) |
+| 04:46:37 | kwcantrell comments "Please make it one sentence." |
+| 04:46:56 | Lead pushes `e1282fa` and replies on the PR (19 s); message answered with `reply_url` at 04:46:58 |
+| 04:49:54 | kwcantrell: `gh pr ready`, approve, `gh pr merge --squash` (merged 04:49:58) |
+| 04:50:09 | Lead answers the `review` and `merged` messages and retires |
+| ≤04:50:17 | Lead's tmux session gone |
+
+To exercise `cards_move`, a second issue (#5, "Add a short Security section to the README") was
+opened at 04:50:55. Its lead started at 04:51:09 and opened draft PR #6. Its tmux session was killed
+by hand twice (04:51:19 and 04:53:39), each time followed by "Run a reconcile now." typed into the
+orchestrator. The first reconcile relaunched it (and pruned the merged Support lead). The second
+reported `crashedTwice`, and the orchestrator ran `cards_move` (04:53:48): card #5 is `blocked`
+with "lead crashed twice; see kali:<leadDir>". This is also the first run of Part 2's step 11, and
+it passed.
+
+#### Checks
+
+- **#8 (helpers and `NO_PROXY`): confirmed.**
+  - The lead's first `gh-factory` call (04:45:28) fetched a token and ran `gh`: `repo view`
+    returned JSON and no `cannot get a GitHub token` appeared. Its only error was the lead's own
+    `issue view --json …,authorAssociation`, a field `gh issue view` doesn't have (finding 1).
+  - The lead's first `git push` (04:45:32) created the branch on GitHub. Every later push and
+    `gh-factory` call worked too.
+  - No command in the lead's transcript mentions `NO_PROXY`, `no_proxy` or a proxy at all.
+- **#11 (orchestrator key): confirmed.** A script read the key from the state file and checked,
+  printing only found or not found. Checks ran after registration and the two questions, after the
+  first claim, launch and ack, after the merge, and after the `cards_move`. The last one:
+  - Transcript (`~/.claude/projects/<scratch orc>/*.jsonl`, one file): key **not found**. No
+    `fak_` substring at all.
+  - Pane (a capture plus the full `pipe-pane` log, 153 KB): key **not found**. No `fak_` substring.
+  - The orchestrator's keyed calls were all `orc-call.mjs`: `inbox_wait`, 2 × `cards_claim`,
+    2 × `inbox_ack` and `cards_move`. It never opened the state file.
+- **Monitor line**: both sessions got `factory: <kind> on <repo>#<n> (card …, message …). Read it,
+  then acknowledge it.` (the orchestrator's `new_request`, the lead's `comment`), and both acked.
+  The lead and orchestrate skills quote the same line.
+- **Allow rules (Part 2 finding 5): fixed.** The orchestrator listed every rule before asking.
+
+#### Findings
+
+1. **The lead asked `gh issue view` for `authorAssociation`.** The lead skill says to weigh each
+   message by `authorAssociation`, and the lead put that field into `gh issue view --json`, which
+   doesn't support it (`gh` has it only through the API). The call failed, the lead retried without
+   it at once, and nothing else was affected. The skill could say where the field comes from (the
+   Factory message, or `gh api`).
+2. **A merged lead's folder is still not pruned on its own (#10).** After the lead exited at
+   04:50:17, its folder stayed. The orchestrator, woken at 04:51 by the second issue, said "The
+   next reconcile will clear it away." The reconcile I asked for at 04:51:20 pruned it.
+3. The lead noted in its reply that issue #3 asked for two sentences and it followed the newer
+   request. That's right.
+
+#### Clean-up
+
+- Stopped: the orchestrator's tmux server (and the second lead's session), the API, worker, web
+  app and smee relay.
+- Revoked the run's personal access token. Uninstalled the plugin, removed the marketplace and
+  the plugin's data and cache folders. Removed the three trust entries added to `~/.claude.json`.
+  `~/.claude/settings.json`, the `~/.claude.json` project keys, the `.credentials.json` key list and
+  the plugins JSON files match the backups (two plugins files differ only in their own refresh
+  timestamps).
+- Deleted the scratch folder and the three scratch sessions' transcript folders.
+- Kept: the App, the repo's history (issue #3 and PR #4 merged; issue #5 and draft PR #6 open,
+  with its branch), Factory's rows (card #5 blocked, its lead active, orchestrator
+  `orc_4b6jdg42qy4bt0`), and `.env.factory`.
