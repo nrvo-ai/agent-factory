@@ -15,7 +15,7 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -23,12 +23,14 @@ import { promisify } from 'node:util';
 import { STATE_FILE, loadCredentials } from './lib/agent.mjs';
 import { leadSettings } from './lib/lead-settings.mjs';
 import { FactoryError, rpc } from './lib/rpc.mjs';
-import { readSettings, writeSettings } from './lib/settings.mjs';
+import { readSettings, writeAtomic, writeSettings } from './lib/settings.mjs';
 
 const FEATURE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const MAX_FEATURE = 41;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const validRepo = (repo) => typeof repo === 'string' && REPO.test(repo) && !repo.split('/').some((p) => p === '.' || p === '..');
+// No `.` or `..` parts, and no part ending in `.git`: `<owner>/<repo>.git` is the cache's folder,
+// which no lead folder may sit inside.
+const validRepo = (repo) => typeof repo === 'string' && REPO.test(repo) && !repo.split('/').some((p) => p === '.' || p === '..' || /\.git$/i.test(p));
 const DEFAULT_CLONES_DIR = '~/.agent-factory/repos';
 const FIRST_PROMPT = 'You are a factory lead. Run /agent-factory:lead.';
 const MAX_REGISTER_TRIES = 5;
@@ -118,12 +120,23 @@ function gitEnv(token, extraConfig = []) {
   return env;
 }
 
-// Atomic, mode 0600.
-function writeFileAtomic(file, text) {
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, text, { mode: 0o600 });
-  renameSync(tmp, file);
+// A lead can write anything in its own folder, and a repo can check anything out into it, so
+// before the launcher writes there it makes sure the folder it writes in is the lead's own:
+// `<leadDir>/<parts…>`, each step a real folder (no symlinks) that resolves to itself. With
+// `create`, a missing folder is made. Returns the folder.
+function leadFolder(leadDir, parts, { create = false } = {}) {
+  const notPlain = (path) => fail(`${path} is not a plain folder`);
+  const isFolder = (st) => st && !st.isSymbolicLink() && st.isDirectory();
+  if (!isFolder(lstatSync(leadDir, { throwIfNoEntry: false }))) throw notPlain(leadDir);
+  let dir = leadDir;
+  for (const part of parts) {
+    dir = join(dir, part);
+    const st = lstatSync(dir, { throwIfNoEntry: false });
+    if (!st && create) mkdirSync(dir);
+    else if (!isFolder(st)) throw notPlain(dir);
+  }
+  if (realpathSync(dir) !== join(realpathSync(leadDir), ...parts)) throw notPlain(dir);
+  return dir;
 }
 
 // The factory credential helper as the only helper (the empty entry clears any inherited list),
@@ -140,21 +153,36 @@ async function setHelper(gitConfig, pluginRoot, dataDir) {
 // folder, its .git and the config must be a real folder, folder and file (no symlinks), so the
 // write can't land outside the lead's own clone.
 async function rewriteLeadHelper(exec, leadDir, pluginRoot, dataDir) {
-  const gitDir = join(leadDir, '.git');
-  const configFile = join(gitDir, 'config');
-  const kinds = [[leadDir, 'isDirectory'], [gitDir, 'isDirectory'], [configFile, 'isFile']];
-  for (const [path, kind] of kinds) {
-    const st = lstatSync(path, { throwIfNoEntry: false });
-    if (!st || st.isSymbolicLink() || !st[kind]()) throw fail(`${path} is not a plain ${kind === 'isFile' ? 'file' : 'folder'}`);
-  }
+  const configFile = join(leadDir, '.git', 'config');
+  // Run again right before each write, since the lead may swap a path at any time: .git is the
+  // lead's own real folder and the config a real file inside it.
+  const checked = () => {
+    const gitDir = leadFolder(leadDir, ['.git']);
+    const st = lstatSync(configFile, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st.isFile() || realpathSync(configFile) !== join(realpathSync(leadDir), '.git', 'config')) {
+      throw fail(`${configFile} is not a plain file`);
+    }
+    return gitDir;
+  };
+  checked();
   const work = mkdtempSync(join(tmpdir(), 'af-config-'));
   try {
     const copy = join(work, 'config');
     writeFileSync(copy, readFileSync(configFile), { mode: 0o600 });
     await setHelper((args) => exec('git', ['config', '--file', copy, ...args], { cwd: work, env: gitEnv() }), pluginRoot, dataDir);
-    const tmp = join(gitDir, `config.${randomBytes(6).toString('hex')}.tmp`);
+    const tmp = join(checked(), `config.${randomBytes(12).toString('hex')}.tmp`);
     writeFileSync(tmp, readFileSync(copy), { mode: statSync(configFile).mode & 0o777, flag: 'wx' });
-    renameSync(tmp, configFile);
+    try {
+      checked();
+      renameSync(tmp, configFile);
+    } catch (e) {
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Nothing to clean up.
+      }
+      throw e;
+    }
   } finally {
     rmSync(work, { recursive: true, force: true });
   }
@@ -347,10 +375,12 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     await cacheGit(['symbolic-ref', 'HEAD', `refs/heads/${defaultBranch}`]);
 
     // 5. The lead's own clone, from the cache (a local path, so the file transport for this one
-    // call), configured and checked out before the lead exists.
+    // call), configured and checked out before the lead exists. --shared: the clone borrows the
+    // cache's objects by path (objects/info/alternates) and gets no hardlinks to the cache's
+    // files, which a lead could otherwise rewrite in place.
     step = 'creating the lead clone';
     mkdirSync(dirname(worktree), { recursive: true });
-    await exec('git', ['clone', '-q', '--no-checkout', '--reference', cache, cache, worktree], { env: gitEnv(undefined, [['protocol.file.allow', 'always']]) });
+    await exec('git', ['clone', '-q', '--no-checkout', '--shared', cache, worktree], { env: gitEnv(undefined, [['protocol.file.allow', 'always']]) });
     await leadGit(['remote', 'set-url', 'origin', remoteUrl]);
     await leadGit(['config', 'user.name', BOT_NAME]);
     await leadGit(['config', 'user.email', BOT_EMAIL]);
@@ -360,6 +390,8 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
 
     // 6. The lead's files.
     step = 'writing the lead files';
+    // The checkout may have put anything at .claude, a symlink included.
+    leadFolder(worktree, ['.claude'], { create: true });
     writeSettings(join(worktree, STATE_FILE), {
       role: 'lead',
       factory_url: factoryUrl,
@@ -384,14 +416,14 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
       // A malformed repo file adds no domains.
     }
     const settings = leadSettings({ factoryHost: new URL(factoryUrl).hostname, extraDomains, home });
-    writeFileAtomic(join(worktree, '.claude', 'settings.local.json'), `${JSON.stringify(settings, null, 2)}\n`);
+    writeAtomic(join(worktree, '.claude', 'settings.local.json'), `${JSON.stringify(settings, null, 2)}\n`);
 
     const excludeFile = join(worktree, '.git', 'info', 'exclude');
     const exclude = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : '';
     const missing = EXCLUDES.filter((line) => !exclude.split('\n').includes(line));
     if (missing.length) {
-      mkdirSync(dirname(excludeFile), { recursive: true });
-      writeFileSync(excludeFile, `${exclude}${exclude && !exclude.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`);
+      leadFolder(worktree, ['.git', 'info'], { create: true });
+      writeAtomic(excludeFile, `${exclude}${exclude && !exclude.endsWith('\n') ? '\n' : ''}${missing.join('\n')}\n`, 0o644);
     }
 
     const indexFile = join(orchestratorDir, '.claude', 'agent-factory', 'leads.json');
@@ -402,7 +434,7 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     } catch {
       // No index yet.
     }
-    if (!index.includes(worktree)) writeFileAtomic(indexFile, `${JSON.stringify([...index, worktree], null, 2)}\n`);
+    if (!index.includes(worktree)) writeAtomic(indexFile, `${JSON.stringify([...index, worktree], null, 2)}\n`);
 
     // 7. tmux. The positional prompt after --permission-mode was checked to start the session with
     // it as the first message (Claude Code 2.1.346, tmux 3.7c).
@@ -472,6 +504,8 @@ export async function relaunchLead({
   }
   const past = Array.isArray(data.relaunches) ? data.relaunches.filter((t) => typeof t === 'string') : [];
   const relaunches = [...past, new Date(now).toISOString()].slice(-KEEP_RELAUNCHES);
+  // The lead may have turned .claude into a link to somewhere else.
+  leadFolder(worktree, ['.claude']);
   writeSettings(file, { ...data, relaunches }, settings.body);
   const recent = relaunches.filter((t) => {
     const age = now - Date.parse(t);

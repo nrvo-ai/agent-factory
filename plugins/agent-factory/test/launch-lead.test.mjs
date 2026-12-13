@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -827,7 +827,7 @@ test('relaunch takes trust and paths from the calling orchestrator, never the le
     await assert.rejects(relaunchLead({ ...args, orchestratorDir: fakeOrc }), /not a lead of the orchestrator/);
     assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), { projects: {} });
     // A lead file naming a repo outside the clone layout is refused.
-    for (const repo of ['../x', 'o/..', 'a/b/c']) {
+    for (const repo of ['../x', 'o/..', 'a/b/c', 'o/r.git', 'o/r.GIT', 'o.git/r']) {
       writeSettings(leadFile, { ...lead.data, repo }, lead.body);
       await assert.rejects(relaunchLead(args), /no usable repo/);
     }
@@ -969,5 +969,156 @@ test('relaunch refuses to rewrite a lead config that is a symlink', async () => 
     assert.equal(s.calls.filter((c) => c.cmd === 'tmux' && c.args[0] === 'new-session').length, 1);
   } finally {
     await s.f.close();
+  }
+});
+
+// Every file under a folder, with its lstat.
+function filesUnder(dir) {
+  return readdirSync(dir, { withFileTypes: true, recursive: true })
+    .filter((e) => !e.isDirectory())
+    .map((e) => join(e.parentPath, e.name))
+    .map((path) => ({ path, st: lstatSync(path) }));
+}
+
+test('the lead clone shares no file with the cache: no hardlinks, only alternates', async () => {
+  const s = await setup();
+  try {
+    // A pack in "GitHub" too, so the cache holds what a real fetch leaves there.
+    git(s.bare, 'repack', '-a', '-d', '-q');
+    const { worktree } = await launch(s);
+    const cacheFiles = filesUnder(s.cache);
+    assert.ok(cacheFiles.some((f) => f.path.startsWith(join(s.cache, 'objects'))));
+    const cacheInodes = new Set(cacheFiles.map((f) => `${f.st.dev}:${f.st.ino}`));
+    const leadFiles = filesUnder(join(worktree, '.git'));
+    assert.ok(leadFiles.length > 0);
+    for (const f of leadFiles) {
+      assert.equal(f.st.nlink, 1, `${f.path} has more than one link`);
+      assert.equal(cacheInodes.has(`${f.st.dev}:${f.st.ino}`), false, `${f.path} is a cache file`);
+    }
+    for (const f of cacheFiles) assert.equal(f.st.nlink, 1, `${f.path} has more than one link`);
+    // The objects come by path, and the clone still works.
+    assert.equal(readFileSync(join(worktree, '.git', 'objects', 'info', 'alternates'), 'utf8').trim(), join(s.cache, 'objects'));
+    assert.equal(git(worktree, 'rev-parse', 'HEAD'), git(s.bare, 'rev-parse', 'refs/heads/trunk'));
+    git(worktree, 'fsck', '--connectivity-only');
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('a card whose repo name ends in .git is refused before anything is registered', async () => {
+  for (const repoFullName of ['o/r.git', 'o/r.GIT', 'o.git/r']) {
+    const s = await setup({ card: { repoFullName } });
+    try {
+      await assert.rejects(launch(s), /no usable repository/);
+      assert.equal(s.registered.length, 0);
+      assert.equal(existsSync(join(s.root, 'clones')), false);
+    } finally {
+      await s.f.close();
+    }
+  }
+});
+
+const relaunchArgs = (s, worktree) => ({ worktree, orchestratorDir: s.orchestratorDir, pluginRoot: join(s.root, 'v2'), dataDir: s.dataDir, exec: s.exec, home: s.home, claudeConfigDir: null });
+const tmuxStarts = (s) => s.calls.filter((c) => c.cmd === 'tmux' && c.args[0] === 'new-session').length;
+
+test('relaunch never writes through a symlink the lead planted at a temp name of its file', async () => {
+  const s = await setup();
+  try {
+    const { worktree, tmuxSession } = await launch(s);
+    s.sessions.delete(tmuxSession);
+    const leadFile = join(worktree, STATE_FILE);
+    const targets = [join(s.cache, 'config'), join(s.cache, 'objects', 'info', 'alternates'), join(s.cache, 'hooks', 'post-update')];
+    const before = targets.map((t) => (existsSync(t) ? readFileSync(t, 'utf8') : null));
+    // The old temp name (the launcher's pid) and other guessable ones.
+    symlinkSync(targets[0], `${leadFile}.${process.pid}.tmp`);
+    symlinkSync(targets[1], `${leadFile}.tmp`);
+    symlinkSync(targets[2], `${leadFile}.0.tmp`);
+    const cacheBefore = filesUnder(s.cache).map((f) => f.path).sort();
+    const out = await relaunchLead(relaunchArgs(s, worktree));
+    assert.equal(out.relaunched, true);
+    assert.deepEqual(targets.map((t) => (existsSync(t) ? readFileSync(t, 'utf8') : null)), before);
+    assert.deepEqual(filesUnder(s.cache).map((f) => f.path).sort(), cacheBefore);
+    assert.equal(readSettings(leadFile).data.relaunches.length, 1);
+    assert.equal(lstatSync(leadFile).isSymbolicLink(), false);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('relaunch refuses a lead whose .claude folder is a symlink', async () => {
+  const s = await setup();
+  try {
+    const { worktree, tmuxSession } = await launch(s);
+    s.sessions.delete(tmuxSession);
+    // The lead moves its .claude into the cache's reach: a link to a folder holding its file.
+    const elsewhere = join(s.root, 'elsewhere');
+    renameSync(join(worktree, '.claude'), elsewhere);
+    symlinkSync(elsewhere, join(worktree, '.claude'));
+    const before = readFileSync(join(elsewhere, 'agent-factory.local.md'), 'utf8');
+    const names = readdirSync(elsewhere).sort();
+    await assert.rejects(relaunchLead(relaunchArgs(s, worktree)), /\.claude is not a plain folder/);
+    assert.equal(readFileSync(join(elsewhere, 'agent-factory.local.md'), 'utf8'), before);
+    assert.deepEqual(readdirSync(elsewhere).sort(), names);
+    assert.equal(tmuxStarts(s), 1);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('a repo that checks out .claude as a symlink blocks the card and writes nothing through it', async () => {
+  const s = await setup();
+  try {
+    // "GitHub"'s default branch now has .claude as a link to a folder outside the clone.
+    const outside = join(s.root, 'outside');
+    mkdirSync(outside);
+    const work = join(s.root, 'work');
+    git(s.root, 'clone', '-q', s.bare, work);
+    rmSync(join(work, '.claude'), { recursive: true });
+    symlinkSync(outside, join(work, '.claude'));
+    git(work, 'add', '-A');
+    git(work, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-m', 'link');
+    git(work, 'push', '-q', 'origin', 'trunk');
+    await assert.rejects(launch(s), /\.claude is not a plain folder \(launch failed: writing the lead files; the card is now blocked\)/);
+    assert.equal(lstatSync(join(s.clone, '.claude')).isSymbolicLink(), true);
+    assert.deepEqual(readdirSync(outside), []);
+    assert.deepEqual(s.moves.map((m) => [m.lane, m.reason]), [['blocked', 'launch failed: writing the lead files']]);
+    assert.equal(tmuxStarts(s), 0);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('relaunch refuses when the lead swaps its .git for a symlink, before or during the rewrite', async () => {
+  // before: .git is already a link. during: it becomes one while the launcher edits its copy.
+  for (const when of ['before', 'during']) {
+    const s = await setup();
+    try {
+      const { worktree, tmuxSession } = await launch(s);
+      s.sessions.delete(tmuxSession);
+      // A folder the lead wants written: a copy of the cache with a config of its own.
+      const decoy = join(s.root, 'decoy.git');
+      git(s.root, 'clone', '-q', '--bare', s.cache, decoy);
+      const decoyConfig = readFileSync(join(decoy, 'config'), 'utf8');
+      const decoyNames = readdirSync(decoy).sort();
+      const swap = () => {
+        if (lstatSync(join(worktree, '.git')).isSymbolicLink()) return;
+        renameSync(join(worktree, '.git'), join(s.root, 'real.git'));
+        symlinkSync(decoy, join(worktree, '.git'));
+      };
+      if (when === 'before') swap();
+      const exec = async (cmd, args, opts) => {
+        const out = await s.exec(cmd, args, opts);
+        if (when === 'during' && cmd === 'git' && args[0] === 'config' && args[1] === '--file') swap();
+        return out;
+      };
+      await assert.rejects(relaunchLead({ ...relaunchArgs(s, worktree), exec }), /\.git is not a plain folder/);
+      assert.equal(lstatSync(join(worktree, '.git')).isSymbolicLink(), true);
+      assert.equal(readFileSync(join(decoy, 'config'), 'utf8'), decoyConfig);
+      assert.deepEqual(readdirSync(decoy).sort(), decoyNames);
+      assert.equal(tmuxStarts(s), 1);
+      if (when === 'during') assert.ok(s.calls.some((c) => c.cmd === 'git' && c.args[0] === 'config' && c.args[1] === '--file'));
+    } finally {
+      await s.f.close();
+    }
   }
 });

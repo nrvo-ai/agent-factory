@@ -6,7 +6,8 @@
 // numbers, true/false, null, or strings (quote with "..." when they contain `:`, `,`, `#`, braces
 // or brackets). Block lists, multi-line strings, anchors and deeper nesting are not supported.
 
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 
 function scalar(raw) {
@@ -140,11 +141,27 @@ export function readSettings(file) {
   return { data: parseYaml(m[1]), body: m[2] };
 }
 
-// Atomic (temp file, then rename), mode 0600.
-export function writeSettings(file, data, body = '') {
+// Writes `file` atomically (temp file, then rename), mode 0600 unless given. The temp file has a
+// random name and is created exclusively, so a file or symlink someone else put in the folder is
+// never written through: a clash fails instead. The rename replaces `file` itself, even when it
+// is a symlink. Nothing is left behind on failure.
+export function writeAtomic(file, text, mode = 0o600) {
   mkdirSync(dirname(file), { recursive: true });
-  const text = `---\n${dumpYaml(data)}\n---\n${body}`;
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, text, { mode: 0o600 });
-  renameSync(tmp, file);
+  const tmp = `${file}.${randomBytes(12).toString('hex')}.tmp`;
+  writeFileSync(tmp, text, { mode, flag: 'wx' });
+  try {
+    renameSync(tmp, file);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Nothing to clean up.
+    }
+    throw e;
+  }
+}
+
+// Atomic and exclusive (see writeAtomic), mode 0600.
+export function writeSettings(file, data, body = '') {
+  writeAtomic(file, `---\n${dumpYaml(data)}\n---\n${body}`);
 }
