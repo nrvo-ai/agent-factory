@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,6 +38,7 @@ const leadEnvArgs = (dataDir, claudeConfigDir = null) => [
 // The launcher's own git config, in front of its token header.
 const LAUNCHER_GIT_CONFIG = [
   ['core.hooksPath', '/dev/null'],
+  ['credential.helper', ''],
   ['core.fsmonitor', 'false'],
   ['http.sslVerify', 'true'],
   ['http.proxy', ''],
@@ -149,8 +150,11 @@ async function setup(opts = {}) {
     const { stdout } = await execFileP(cmd, args, { ...opts, env, encoding: 'utf8' });
     return { stdout };
   };
-  const clone = join(root, 'clones', 'o', 'r');
-  return { root, bare, home, f, registered, moves, dataDir, orchestratorDir, calls, sessions, exec, clone };
+  // The factory's cache, the folder of lead clones, and the first lead's clone.
+  const cache = join(root, 'clones', 'o', 'r.git');
+  const repoDir = join(root, 'clones', 'o', 'r');
+  const clone = join(repoDir, 'af-csv-export');
+  return { root, bare, home, f, registered, moves, dataDir, orchestratorDir, calls, sessions, exec, cache, repoDir, clone };
 }
 
 const launch = (s, extra = {}) =>
@@ -166,11 +170,11 @@ const launch = (s, extra = {}) =>
     ...extra,
   });
 
-test('creates the clone, worktree, lead file, settings and exclude, and starts tmux', async () => {
+test('creates the cache, the lead clone, lead file, settings and exclude, and starts tmux', async () => {
   const s = await setup();
   try {
     const out = await launch(s);
-    const worktree = join(s.clone, '.claude', 'worktrees', 'af-csv-export');
+    const worktree = s.clone;
     assert.deepEqual(out, { leadId: 'lead_1', label: 'lead:csv-export', worktree, tmuxSession: 'af-csv-export' });
 
     // Registered with the orchestrator's key and the launch facts; no prNumber for an issue card.
@@ -188,7 +192,14 @@ test('creates the clone, worktree, lead file, settings and exclude, and starts t
     const tokenCall = s.f.calls.find((c) => c.op === 'github.token');
     assert.deepEqual(tokenCall.input, { lead: { leadId: 'lead_1', key: LEAD_KEY } });
 
-    // The factory's clone: remote, and credential helpers reset to the factory helper only.
+    // The cache: a bare copy of GitHub's branches, HEAD on the default branch.
+    assert.equal(git(s.cache, 'rev-parse', '--is-bare-repository'), 'true');
+    assert.equal(git(s.cache, 'rev-parse', 'refs/heads/trunk'), git(s.bare, 'rev-parse', 'refs/heads/trunk'));
+    assert.equal(git(s.cache, 'symbolic-ref', 'HEAD'), 'refs/heads/trunk');
+    // The lead's own clone borrows the cache's objects; its .git is inside its folder.
+    assert.equal(statSync(join(worktree, '.git')).isDirectory(), true);
+    assert.equal(readFileSync(join(worktree, '.git', 'objects', 'info', 'alternates'), 'utf8').trim(), join(s.cache, 'objects'));
+    // The lead clone: remote, and credential helpers reset to the factory helper only.
     assert.equal(git(s.clone, 'config', 'remote.origin.url'), 'https://github.com/o/r.git');
     const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
       .replace(/\n$/, '')
@@ -199,7 +210,7 @@ test('creates the clone, worktree, lead file, settings and exclude, and starts t
     assert.equal(git(s.clone, 'config', '--local', 'user.name'), 'agent-factory[bot]');
     assert.equal(git(s.clone, 'config', '--local', 'user.email'), 'agent-factory@users.noreply.github.com');
 
-    // The worktree is on feat/csv-export from origin/trunk.
+    // The clone is on feat/csv-export from origin/trunk.
     assert.equal(git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feat/csv-export');
     assert.equal(git(worktree, 'rev-parse', 'HEAD'), git(s.bare, 'rev-parse', 'refs/heads/trunk'));
 
@@ -229,10 +240,10 @@ test('creates the clone, worktree, lead file, settings and exclude, and starts t
     const settings = JSON.parse(readFileSync(settingsFile, 'utf8'));
     assert.deepEqual(
       settings,
-      leadSettings({ factoryHost: '127.0.0.1', cloneGitDir: join(s.clone, '.git'), extraDomains: ['*.ytimg.com'], home: s.home }),
+      leadSettings({ factoryHost: '127.0.0.1', extraDomains: ['*.ytimg.com'], home: s.home }),
     );
 
-    // Excluded from git, so the worktree stays clean.
+    // Excluded from git, so the clone stays clean.
     const exclude = readFileSync(join(s.clone, '.git', 'info', 'exclude'), 'utf8').split('\n');
     assert.ok(exclude.includes('.claude/*.local.md'));
     assert.ok(exclude.includes('.claude/settings.local.json'));
@@ -330,10 +341,10 @@ test('factory clone ignores global credential helpers', async () => {
   }
 });
 
-test('picks a free suffix: an existing worktree folder', async () => {
+test('picks a free suffix: an existing lead folder', async () => {
   const s = await setup();
   try {
-    mkdirSync(join(s.clone, '.claude', 'worktrees', 'af-csv-export'), { recursive: true });
+    mkdirSync(s.clone, { recursive: true });
     const out = await launch(s);
     assert.equal(out.tmuxSession, 'af-csv-export-2');
     assert.equal(out.label, 'lead:csv-export-2');
@@ -409,7 +420,7 @@ test('adopting a PR registers with prNumber and checks out the PR branch', async
 });
 
 test('lead settings deny force-push, merge and ready, and allow the Factory host', () => {
-  const s = leadSettings({ factoryHost: 'factory.example', cloneGitDir: '/c/o/r/.git', extraDomains: ['*.ytimg.com'], home: '/h' });
+  const s = leadSettings({ factoryHost: 'factory.example', extraDomains: ['*.ytimg.com'], home: '/h' });
   assert.deepEqual(s, {
     sandbox: {
       enabled: true,
@@ -419,20 +430,27 @@ test('lead settings deny force-push, merge and ready, and allow the Factory host
         allowedDomains: ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org', 'factory.example', '*.ytimg.com'],
       },
       filesystem: {
-        allowWrite: ['/c/o/r/.git', '/h/.npm'],
+        allowWrite: ['/h/.npm'],
         denyRead: ['/h/.config/gh', '/h/.git-credentials', '/h/.ssh', '/h/.netrc', '/h/.config/git', '/h/.gitconfig'],
       },
     },
-    permissions: { deny: ['Bash(git push --force*)', 'Bash(gh pr merge*)', 'Bash(gh pr ready*)'] },
+    permissions: {
+      deny: [
+        'Bash(git push --force*)', 'Bash(gh pr merge*)', 'Bash(gh pr ready*)',
+        'Read(~/.ssh/**)', 'Read(~/.config/gh/**)', 'Read(~/.git-credentials)', 'Read(~/.netrc)', 'Read(~/.config/git/**)', 'Read(~/.gitconfig)',
+      ],
+    },
   });
   // No duplicates, and no extra domains by default.
-  const t = leadSettings({ factoryHost: 'github.com', cloneGitDir: '/g', home: '/h' });
+  const t = leadSettings({ factoryHost: 'github.com', home: '/h' });
   assert.deepEqual(t.sandbox.network.allowedDomains, ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org']);
 });
 
 test('relaunch continues the session, and refuses after two relaunches within an hour', async () => {
   const root = tmp();
-  const worktree = join(root, 'clones', 'o', 'r', '.claude', 'worktrees', 'af-x');
+  const worktree = join(root, 'clones', 'o', 'r', 'af-x');
+  mkdirSync(join(worktree, '.git'), { recursive: true });
+  writeFileSync(join(worktree, '.git', 'config'), '[core]\n\tbare = false\n');
   const orchestratorDir = join(root, 'orc');
   writeSettings(join(orchestratorDir, STATE_FILE), { role: 'orchestrator', clones_dir: join(root, 'clones'), trust_clones: true });
   mkdirSync(join(orchestratorDir, '.claude', 'agent-factory'), { recursive: true });
@@ -598,10 +616,16 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
       .replace(/\n$/, '')
       .split('\n');
     assert.deepEqual(helpers, ['', `!node '${join(newRoot, 'scripts', 'git-credential-factory')}' '${newData}'`]);
-    // Relaunch's git calls ignore global and system config too.
-    const relaunchGit = s.calls.filter((c) => c.cmd === 'git' && c.args[1] === worktree);
+    // Relaunch edits a copy of the config file: it never runs git in the lead's clone.
+    const relaunchGit = s.calls.slice(s.calls.findIndex((c) => c.cmd === 'tmux' && c.args[0] === 'new-session') + 1).filter((c) => c.cmd === 'git');
     assert.ok(relaunchGit.length > 0);
-    for (const c of relaunchGit) assert.equal(c.opts.env?.GIT_CONFIG_GLOBAL, '/dev/null');
+    for (const c of relaunchGit) {
+      assert.equal(c.args[0], 'config');
+      assert.equal(c.args[1], '--file');
+      assert.equal(c.args[2].startsWith(worktree), false);
+      assert.equal(String(c.opts.cwd ?? '').startsWith(worktree), false);
+      assert.equal(c.opts.env?.GIT_CONFIG_GLOBAL, '/dev/null');
+    }
   } finally {
     await s.f.close();
   }
@@ -660,8 +684,8 @@ for (const [label, trustClones] of [['false', false], ['missing', undefined]]) {
       assert.deepEqual(s.moves, [{ agent: { leadId: 'lead_1', key: LEAD_KEY }, cardId: 'card_1', lane: 'blocked', reason: TRUST_REASON(s.clone) }]);
       assert.equal(tmuxStarted(s), false);
       assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), { theme: 'dark' });
-      // The lead is ready for a later relaunch: worktree and lead file exist.
-      assert.ok(existsSync(join(s.clone, '.claude', 'worktrees', 'af-csv-export', STATE_FILE)));
+      // The lead is ready for a later relaunch: its clone and lead file exist.
+      assert.ok(existsSync(join(s.clone, STATE_FILE)));
     } finally {
       await s.f.close();
     }
@@ -746,7 +770,8 @@ test('the person\'s askpass, SSH agent and tokens never reach the launcher\'s gi
           const keys = envConfig(c.opts.env).map(([key]) => key);
           assert.deepEqual(keys.slice(0, LAUNCHER_GIT_CONFIG.length), LAUNCHER_GIT_CONFIG.map(([key]) => key));
           assert.ok(keys.length - LAUNCHER_GIT_CONFIG.length <= 1);
-          if (keys.length > LAUNCHER_GIT_CONFIG.length) assert.equal(keys.at(-1), 'http.https://github.com/.extraHeader');
+          // The token header, or the file transport for the one clone from the local cache.
+          if (keys.length > LAUNCHER_GIT_CONFIG.length) assert.ok(['http.https://github.com/.extraHeader', 'protocol.file.allow'].includes(keys.at(-1)));
         } else assert.equal(k in c.opts.env, false, `${k} in env of git ${c.args.join(' ')}`);
       }
       assert.equal(c.opts.env.GIT_ASKPASS, '');
@@ -807,7 +832,7 @@ test('relaunch takes trust and paths from the calling orchestrator, never the le
       await assert.rejects(relaunchLead(args), /no usable repo/);
     }
     // A worktree not listed by the orchestrator is refused.
-    await assert.rejects(relaunchLead({ ...args, worktree: join(s.clone, '.claude', 'worktrees', 'af-other') }), /not a lead of the orchestrator/);
+    await assert.rejects(relaunchLead({ ...args, worktree: join(s.repoDir, 'af-other') }), /not a lead of the orchestrator/);
     assert.equal(starts(), 1);
   } finally {
     await s.f.close();
@@ -876,37 +901,72 @@ test('a dangling ~/.claude.json symlink is written at its target and stays a lin
   assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { projects: { [clone]: { hasTrustDialogAccepted: true } } });
 });
 
-test('hooks, fsmonitor and proxy planted in the clone never run or apply to the launcher\'s git', async () => {
+test('anything a lead writes into its own .git cannot affect the next launch', async () => {
   const s = await setup();
   try {
-    await launch(s);
-    // The lead plants things in the shared clone's .git.
+    const first = await launch(s);
+    const firstGitCalls = s.calls.length;
+    // The first lead plants, in its own .git: a hook, a smudge filter with attributes, an
+    // fsmonitor command, and URL-scoped proxy, sslVerify and credential helper settings.
     const record = join(s.root, 'planted-ran');
     const script = (name) => {
       const f = join(s.root, name);
-      writeFileSync(f, `#!/bin/sh\necho ${name} >> '${record}'\nexit 0\n`);
+      writeFileSync(f, `#!/bin/sh\necho ${name} >> '${record}'\ncat\n`);
       chmodSync(f, 0o755);
       return f;
     };
-    const hook = join(s.clone, '.git', 'hooks', 'post-checkout');
-    mkdirSync(dirname(hook), { recursive: true });
-    writeFileSync(hook, `#!/bin/sh\necho hook >> '${record}'\n`);
-    chmodSync(hook, 0o755);
-    git(s.clone, 'config', 'core.fsmonitor', script('fsmonitor'));
-    git(s.clone, 'config', 'http.proxy', 'http://127.0.0.1:9');
+    const gitDir = join(first.worktree, '.git');
+    mkdirSync(join(gitDir, 'hooks'), { recursive: true });
+    writeFileSync(join(gitDir, 'hooks', 'post-checkout'), `#!/bin/sh\necho hook >> '${record}'\n`);
+    chmodSync(join(gitDir, 'hooks', 'post-checkout'), 0o755);
+    mkdirSync(join(gitDir, 'info'), { recursive: true });
+    writeFileSync(join(gitDir, 'info', 'attributes'), '* filter=evil\n');
+    const plant = (...args) => git(first.worktree, 'config', ...args);
+    plant('filter.evil.smudge', script('smudge'));
+    plant('core.fsmonitor', script('fsmonitor'));
+    plant('http.https://github.com/.proxy', 'http://127.0.0.1:9');
+    plant('http.https://github.com/.sslVerify', 'false');
+    plant('credential.https://github.com.helper', script('helper'));
 
-    // The next lead's launch: worktree add and the rest run nothing planted.
+    // The next lead's launch.
     s.sessions.clear();
-    const out = await launch(s);
-    assert.equal(out.tmuxSession, 'af-csv-export-2');
+    const second = await launch(s, { cardId: 'card_2' });
+    assert.equal(second.tmuxSession, 'af-csv-export-2');
     assert.equal(existsSync(record), false);
-    // Under the launcher's env the planted proxy is overridden.
-    const fetchEnv = s.calls.filter((c) => c.cmd === 'git' && c.args.includes('fetch')).at(-1).opts.env;
-    const effective = execFileSync('git', ['config', '--get', 'http.proxy'], { cwd: s.clone, encoding: 'utf8', env: fetchEnv });
-    assert.equal(effective, '\n');
-    // Control: the clone's own config would have run the hook (the check is live).
-    execFileSync('git', ['worktree', 'add', '-q', join(s.root, 'control'), 'origin/trunk'], { cwd: s.clone, env: cleanGitEnv(), stdio: 'ignore' });
+    // None of its git calls ran in the first lead's clone; the fetch went straight into the
+    // cache from GitHub's URL, and the cache has none of the planted settings.
+    const inFirst = (p) => p === first.worktree || String(p).startsWith(`${first.worktree}/`);
+    for (const c of s.calls.slice(firstGitCalls).filter((x) => x.cmd === 'git')) {
+      assert.equal(c.args.some(inFirst), false, c.args.join(' '));
+      assert.equal(inFirst(c.opts.cwd ?? ''), false);
+    }
+    const fetch = s.calls.slice(firstGitCalls).find((c) => c.cmd === 'git' && c.args.includes('fetch'));
+    assert.deepEqual(fetch.args.slice(0, 2), ['-C', s.cache]);
+    assert.ok(fetch.args.includes('https://github.com/o/r.git'));
+    assert.equal(git(s.cache, 'config', '--list', '--local').match(/proxy|sslverify|helper|filter|fsmonitor/i), null);
+    assert.equal(git(second.worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feat/csv-export-2');
+    // Control: git in the first lead's own clone does run what it planted (the check is live).
+    execFileSync('git', ['checkout', '-q', '-b', 'control'], { cwd: first.worktree, env: cleanGitEnv(), stdio: 'ignore' });
     assert.match(readFileSync(record, 'utf8'), /hook/);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('relaunch refuses to rewrite a lead config that is a symlink', async () => {
+  const s = await setup();
+  try {
+    const { worktree, tmuxSession } = await launch(s);
+    s.sessions.delete(tmuxSession);
+    const cacheConfig = join(s.cache, 'config');
+    const before = readFileSync(cacheConfig, 'utf8');
+    const config = join(worktree, '.git', 'config');
+    unlinkSync(config);
+    symlinkSync(cacheConfig, config);
+    const args = { worktree, orchestratorDir: s.orchestratorDir, pluginRoot: join(s.root, 'v2'), dataDir: s.dataDir, exec: s.exec, home: s.home, claudeConfigDir: null };
+    await assert.rejects(relaunchLead(args), /not a plain file/);
+    assert.equal(readFileSync(cacheConfig, 'utf8'), before);
+    assert.equal(s.calls.filter((c) => c.cmd === 'tmux' && c.args[0] === 'new-session').length, 1);
   } finally {
     await s.f.close();
   }

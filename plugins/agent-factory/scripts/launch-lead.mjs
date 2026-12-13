@@ -1,18 +1,22 @@
-// The launcher: turns a claimed card into a running lead in its own worktree and tmux session.
+// The launcher: turns a claimed card into a running lead in its own clone and tmux session.
 //   node launch-lead.mjs <orchestratorDir> <cardId> <feature>   (reads CLAUDE_PLUGIN_DATA)
-//   node launch-lead.mjs --relaunch <orchestratorDir> <worktree>   (reads CLAUDE_PLUGIN_DATA)
+//   node launch-lead.mjs --relaunch <orchestratorDir> <leadDir>   (reads CLAUDE_PLUGIN_DATA)
 // Prints the result as JSON on stdout (never a key). Exits 1 with a message on failure.
 //
-// Leads work in the factory's own clone (<clones_dir>/<owner>/<repo>), never the person's. Every
-// git call here runs without global or system config, and authenticates as the new lead through
-// environment config (an http.extraHeader), so no key or token is ever on a command line or in a
-// config file. The clone's own config names only the factory credential helper, for the lead's
-// later git work in its worktree.
+// Layout, all under clones_dir (the factory's own, never the person's clones):
+//   <owner>/<repo>.git          a bare cache only the launcher writes (leads can't)
+//   <owner>/<repo>/af-<feature> each lead's own clone, borrowing objects from the cache
+// The launcher runs git in a lead's clone only while creating it, before the lead exists. After
+// that the lead may change anything in its own .git, so the launcher never runs git there again:
+// a relaunch rewrites the helper path in a copy of the config file and moves it into place.
+// Every git call here runs without global or system config, and authenticates as the new lead
+// through environment config (an http.extraHeader), so no key or token is ever on a command line
+// or in a config file. The lead's clone names only the factory credential helper.
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
-import { homedir, hostname } from 'node:os';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -61,11 +65,12 @@ function emptyGhConfigDir(dataDir) {
   return dir;
 }
 
-// Config for the launcher's own git, which runs unsandboxed in a clone whose .git the lead can
-// write: no hooks, no fsmonitor command, TLS verified, no proxy, and https as the only transport.
-// Environment config outranks the clone's own config.
+// Config for the launcher's own git (defence in depth; leads can't write where it runs): no hooks,
+// no fsmonitor command, no configured credential helper, TLS verified, no proxy, and https as the
+// only transport.
 const LAUNCHER_GIT_CONFIG = [
   ['core.hooksPath', '/dev/null'],
+  ['credential.helper', ''],
   ['core.fsmonitor', 'false'],
   ['http.sslVerify', 'true'],
   ['http.proxy', ''],
@@ -75,7 +80,7 @@ const LAUNCHER_GIT_CONFIG = [
 const TMUX_SESSION = /^af-[a-z0-9][a-z0-9-]{0,40}$/;
 const BOT_NAME = 'agent-factory[bot]';
 const BOT_EMAIL = 'agent-factory@users.noreply.github.com';
-const EXCLUDES = ['.claude/*.local.md', '.claude/settings.local.json', '.claude/worktrees/'];
+const EXCLUDES = ['.claude/*.local.md', '.claude/settings.local.json'];
 
 const execFileP = promisify(execFile);
 async function defaultExec(cmd, args, opts = {}) {
@@ -93,7 +98,7 @@ const expandHome = (p, home) => (p === '~' ? home : p.startsWith('~/') ? join(ho
 // The environment for every git call: no global or system config, no prompts or askpass, none
 // of the person's credentials, nothing inherited that could point git elsewhere. With a token,
 // github.com requests carry it as a header.
-function gitEnv(token) {
+function gitEnv(token, extraConfig = []) {
   const env = { ...process.env };
   for (const k of Object.keys(env)) {
     if (/^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/.test(k) || /^GIT_(DIR|WORK_TREE|INDEX_FILE|COMMON_DIR)$/.test(k)) delete env[k];
@@ -103,7 +108,7 @@ function gitEnv(token) {
   env.GIT_CONFIG_GLOBAL = '/dev/null';
   env.GIT_CONFIG_NOSYSTEM = '1';
   env.GIT_TERMINAL_PROMPT = '0';
-  const config = [...LAUNCHER_GIT_CONFIG];
+  const config = [...LAUNCHER_GIT_CONFIG, ...extraConfig];
   if (token) config.push(['http.https://github.com/.extraHeader', `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`]);
   config.forEach(([key, value], i) => {
     env[`GIT_CONFIG_KEY_${i}`] = key;
@@ -121,21 +126,44 @@ function writeFileAtomic(file, text) {
   renameSync(tmp, file);
 }
 
-// The clone's local config: the factory's commit identity, and the factory credential helper as
-// the only helper (the empty entry clears any inherited list). Rewritten on every launch and
-// relaunch, so the helper path follows the installed plugin.
-async function configureClone(git, pluginRoot, dataDir) {
-  await git(['config', 'user.name', BOT_NAME]);
-  await git(['config', 'user.email', BOT_EMAIL]);
-  await succeeds(git(['config', '--unset-all', 'credential.helper'])); // exits 5 when none is set
-  await git(['config', '--add', 'credential.helper', '']);
-  await git(['config', '--add', 'credential.helper', `!node ${shellQuote(join(pluginRoot, 'scripts', 'git-credential-factory'))} ${shellQuote(dataDir)}`]);
+// The factory credential helper as the only helper (the empty entry clears any inherited list),
+// as `git config` argument lists. Rewritten on every launch and relaunch, so the helper path
+// follows the installed plugin.
+async function setHelper(gitConfig, pluginRoot, dataDir) {
+  await succeeds(gitConfig(['--unset-all', 'credential.helper'])); // exits 5 when none is set
+  await gitConfig(['--add', 'credential.helper', '']);
+  await gitConfig(['--add', 'credential.helper', `!node ${shellQuote(join(pluginRoot, 'scripts', 'git-credential-factory'))} ${shellQuote(dataDir)}`]);
 }
 
-// Claude Code's trust for the factory clone (its worktrees inherit it), in <home>/.claude.json.
-// Returns whether the clone is trusted. With `grant`, an untrusted clone is trusted first:
+// A relaunch's only change to a lead's clone, without running git in it: the helper is set in a
+// private copy of `<leadDir>/.git/config`, which then replaces the original by rename. The lead
+// folder, its .git and the config must be a real folder, folder and file (no symlinks), so the
+// write can't land outside the lead's own clone.
+async function rewriteLeadHelper(exec, leadDir, pluginRoot, dataDir) {
+  const gitDir = join(leadDir, '.git');
+  const configFile = join(gitDir, 'config');
+  const kinds = [[leadDir, 'isDirectory'], [gitDir, 'isDirectory'], [configFile, 'isFile']];
+  for (const [path, kind] of kinds) {
+    const st = lstatSync(path, { throwIfNoEntry: false });
+    if (!st || st.isSymbolicLink() || !st[kind]()) throw fail(`${path} is not a plain ${kind === 'isFile' ? 'file' : 'folder'}`);
+  }
+  const work = mkdtempSync(join(tmpdir(), 'af-config-'));
+  try {
+    const copy = join(work, 'config');
+    writeFileSync(copy, readFileSync(configFile), { mode: 0o600 });
+    await setHelper((args) => exec('git', ['config', '--file', copy, ...args], { cwd: work, env: gitEnv() }), pluginRoot, dataDir);
+    const tmp = join(gitDir, `config.${randomBytes(6).toString('hex')}.tmp`);
+    writeFileSync(tmp, readFileSync(copy), { mode: statSync(configFile).mode & 0o777, flag: 'wx' });
+    renameSync(tmp, configFile);
+  } finally {
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+// Claude Code's trust for a lead's clone folder, in <home>/.claude.json.
+// Returns whether the folder is trusted. With `grant`, an untrusted clone is trusted first:
 // a read-modify-write that keeps every other key and the file's mode, written atomically.
-// Only ever the clone's own path, which must be inside clones_dir. A file that doesn't parse
+// Only ever a path inside clones_dir. A file that doesn't parse
 // is left alone and counts as untrusted.
 // The file is `$CLAUDE_CONFIG_DIR/.claude.json` when that is set (claudeConfigDir), else
 // `<home>/.claude.json`; a symlinked file (even a dangling one) is written at its target and
@@ -244,15 +272,12 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
   const factoryUrl = typeof orc.factory_url === 'string' && orc.factory_url ? orc.factory_url : creds.factoryUrl;
   const clonesDir = resolve(expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
   const [owner, name] = repo.split('/');
-  const clone = join(clonesDir, owner, name);
-  const worktreeOf = (f) => join(clone, '.claude', 'worktrees', `af-${f}`);
-  const git = (args, token) => exec('git', ['-C', clone, ...args], { env: gitEnv(token) });
+  const cache = join(clonesDir, owner, `${name}.git`);
+  const leadDirOf = (f) => join(clonesDir, owner, name, `af-${f}`);
+  const cacheGit = (args, token) => exec('git', ['-C', cache, ...args], { env: gitEnv(token) });
 
-  // 2. A free feature name: no worktree folder, no tmux session, no local branch.
-  const isFree = async (f) =>
-    !existsSync(worktreeOf(f)) &&
-    !(await succeeds(exec('tmux', ['has-session', '-t', `=af-${f}`], {}))) &&
-    !(existsSync(join(clone, '.git')) && (await succeeds(git(['show-ref', '--verify', '--quiet', `refs/heads/feat/${f}`]))));
+  // 2. A free feature name: no lead folder and no tmux session.
+  const isFree = async (f) => !existsSync(leadDirOf(f)) && !(await succeeds(exec('tmux', ['has-session', '-t', `=af-${f}`], {})));
   let n = 0;
   const nextFree = async () => {
     for (n += 1; n < 100; n += 1) {
@@ -284,28 +309,27 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     }
   }
   const tmuxSession = `af-${chosen}`;
-  const worktree = worktreeOf(chosen);
+  // Called `worktree` in the result and the orchestrator's index: the lead's working folder.
+  const worktree = leadDirOf(chosen);
+  const leadGit = (args) => exec('git', ['-C', worktree, ...args], { env: gitEnv() });
 
   // Anything failing from here on leaves a registered lead: block its card, best-effort, so a
   // person sees why, then report the original error.
   let step = 'starting';
   try {
-    // 4. The factory's clone, authenticated as the new lead.
+    // 4. The factory's cache, fetched as the new lead.
     step = 'getting a GitHub token';
     const { token } = await rpcImpl(creds, 'github.token', { lead: { leadId: lead.leadId, key: lead.key } });
-    step = 'preparing the clone';
+    step = 'preparing the cache';
     const remoteUrl = `https://github.com/${repo}.git`;
-    if (!existsSync(join(clone, '.git'))) {
-      mkdirSync(clone, { recursive: true });
-      await git(['init', '-q']);
+    if (!existsSync(cache)) {
+      mkdirSync(cache, { recursive: true });
+      await cacheGit(['init', '-q', '--bare']);
     }
-    if (await succeeds(git(['config', '--get', 'remote.origin.url']))) await git(['remote', 'set-url', 'origin', remoteUrl]);
-    else await git(['remote', 'add', 'origin', remoteUrl]);
-    await configureClone(git, pluginRoot, dataDir);
 
     step = 'reading the remote branches';
     const patterns = ['HEAD', ...(prNumber !== undefined ? ['refs/heads/*', `refs/pull/${prNumber}/head`] : [])];
-    const remote = parseLsRemote((await git(['ls-remote', '--symref', 'origin', ...patterns], token)).stdout);
+    const remote = parseLsRemote((await cacheGit(['ls-remote', '--symref', remoteUrl, ...patterns], token)).stdout);
     const defaultBranch = remote.head;
     if (!defaultBranch) throw fail(`Cannot find the default branch of ${repo}`);
     let branch = `feat/${chosen}`;
@@ -318,12 +342,21 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
       branch = heads[0];
     }
     step = 'fetching';
-    await git(['fetch', '-q', '--prune', 'origin'], token);
+    // No auto-gc: lead clones borrow the cache's objects.
+    await cacheGit(['fetch', '-q', '--prune', '--no-auto-gc', remoteUrl, '+refs/heads/*:refs/heads/*'], token);
+    await cacheGit(['symbolic-ref', 'HEAD', `refs/heads/${defaultBranch}`]);
 
-    // 5. The worktree.
-    step = 'creating the worktree';
-    if (prNumber !== undefined) await git(['worktree', 'add', '-q', '--track', '-b', branch, worktree, `origin/${branch}`]);
-    else await git(['worktree', 'add', '-q', '--no-track', '-b', branch, worktree, `origin/${defaultBranch}`]);
+    // 5. The lead's own clone, from the cache (a local path, so the file transport for this one
+    // call), configured and checked out before the lead exists.
+    step = 'creating the lead clone';
+    mkdirSync(dirname(worktree), { recursive: true });
+    await exec('git', ['clone', '-q', '--no-checkout', '--reference', cache, cache, worktree], { env: gitEnv(undefined, [['protocol.file.allow', 'always']]) });
+    await leadGit(['remote', 'set-url', 'origin', remoteUrl]);
+    await leadGit(['config', 'user.name', BOT_NAME]);
+    await leadGit(['config', 'user.email', BOT_EMAIL]);
+    await setHelper((args) => leadGit(['config', ...args]), pluginRoot, dataDir);
+    if (prNumber !== undefined) await leadGit(['checkout', '-q', '--track', '-b', branch, `origin/${branch}`]);
+    else await leadGit(['checkout', '-q', '--no-track', '-b', branch, `origin/${defaultBranch}`]);
 
     // 6. The lead's files.
     step = 'writing the lead files';
@@ -350,10 +383,10 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     } catch {
       // A malformed repo file adds no domains.
     }
-    const settings = leadSettings({ factoryHost: new URL(factoryUrl).hostname, cloneGitDir: join(clone, '.git'), extraDomains, home });
+    const settings = leadSettings({ factoryHost: new URL(factoryUrl).hostname, extraDomains, home });
     writeFileAtomic(join(worktree, '.claude', 'settings.local.json'), `${JSON.stringify(settings, null, 2)}\n`);
 
-    const excludeFile = join(clone, '.git', 'info', 'exclude');
+    const excludeFile = join(worktree, '.git', 'info', 'exclude');
     const exclude = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : '';
     const missing = EXCLUDES.filter((line) => !exclude.split('\n').includes(line));
     if (missing.length) {
@@ -373,8 +406,8 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
 
     // 7. tmux. The positional prompt after --permission-mode was checked to start the session with
     // it as the first message (Claude Code 2.1.346, tmux 3.7c).
-    step = 'checking the clone is trusted';
-    if (!ensureCloneTrust({ home, clone, clonesDir, grant: orc.trust_clones === true, claudeConfigDir })) throw trustNeeded(clone);
+    step = 'checking the lead folder is trusted';
+    if (!ensureCloneTrust({ home, clone: worktree, clonesDir, grant: orc.trust_clones === true, claudeConfigDir })) throw trustNeeded(worktree);
     step = 'starting tmux';
     const env = leadEnv({ claudeConfigDir, ghConfigDir: emptyGhConfigDir(dataDir) });
     await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--permission-mode', 'auto', FIRST_PROMPT], {});
@@ -395,7 +428,8 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
 // within an hour mean it crashed twice: nothing starts, and the orchestrator blocks the card.
 // The lead can write its own file, so nothing that grants trust or picks a path comes from it
 // unchecked: the orchestrator (its folder given by the caller) supplies clones_dir and
-// trust_clones, must list the worktree in its leads.json, and the worktree must be in the clone.
+// trust_clones, must list the lead folder in its leads.json, and the folder must be
+// <clones_dir>/<owner>/<repo>/<tmux_session>. `worktree` is the lead's folder.
 export async function relaunchLead({
   worktree, orchestratorDir, pluginRoot, dataDir, exec = defaultExec, rpcImpl = rpc, home = homedir(),
   claudeConfigDir = process.env.CLAUDE_CONFIG_DIR, now = Date.now(),
@@ -419,14 +453,14 @@ export async function relaunchLead({
   if (data?.role !== 'lead' || typeof tmuxSession !== 'string' || !TMUX_SESSION.test(tmuxSession)) throw fail(`No lead in ${worktree}`);
   if (!validRepo(data.repo)) throw fail(`The lead in ${worktree} has no usable repo`);
   const clonesDir = resolve(expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
-  const clone = join(clonesDir, ...data.repo.split('/'));
-  if (!resolve(worktree).startsWith(join(clone, '.claude', 'worktrees') + sep)) throw fail(`${worktree} is not a worktree of ${clone}`);
+  const repoDir = join(clonesDir, ...data.repo.split('/'));
+  if (resolve(worktree) !== join(repoDir, tmuxSession)) throw fail(`${worktree} is not the lead folder ${join(repoDir, tmuxSession)}`);
   if (await succeeds(exec('tmux', ['has-session', '-t', `=${tmuxSession}`], {}))) {
     return { tmuxSession, relaunched: false, crashedTwice: false };
   }
   // The same trust check as a launch; an untrusted clone blocks the card and starts nothing.
-  if (!ensureCloneTrust({ home, clone, clonesDir, grant: orc.trust_clones === true, claudeConfigDir })) {
-    const err = trustNeeded(clone);
+  if (!ensureCloneTrust({ home, clone: worktree, clonesDir, grant: orc.trust_clones === true, claudeConfigDir })) {
+    const err = trustNeeded(worktree);
     const creds = dataDir ? loadCredentials(dataDir) : null;
     try {
       if (!creds) throw new FactoryError('unauthenticated', 'no credentials');
@@ -444,8 +478,7 @@ export async function relaunchLead({
     return age >= 0 && age < HOUR_MS;
   });
   if (recent.length >= 2) return { tmuxSession, relaunched: false, crashedTwice: true };
-  const git = (args) => exec('git', ['-C', worktree, ...args], { env: gitEnv() });
-  await configureClone(git, pluginRoot, dataDir);
+  await rewriteLeadHelper(exec, worktree, pluginRoot, dataDir);
   const env = leadEnv({ claudeConfigDir, ghConfigDir: emptyGhConfigDir(dataDir) });
   await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--continue', '--permission-mode', 'auto'], {});
   return { tmuxSession, relaunched: true, crashedTwice: false };
