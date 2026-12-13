@@ -494,3 +494,76 @@ it passed.
 - Kept: the App, the repo's history (issue #3 and PR #4 merged; issue #5 and draft PR #6 open,
   with its branch), Factory's rows (card #5 blocked, its lead active, orchestrator
   `orc_4b6jdg42qy4bt0`), and `.env.factory`.
+
+## Part 4: first run against production Factory
+
+### Results (2026-12-13, Claude Code 2.1.346, Sonnet 5.5, plugin at b84e917, then 17b92fa)
+
+**Result: PASS**, after one Factory-side hold and one plugin fix. An `@agent` issue on a real
+nrvo-ai repo went to a merged PR through production Factory, with a member's comment answered on
+the way and the lead gone after the merge.
+
+#### Setup used
+
+- **Factory**: production at `https://factory.nrvo.ai`, nrvo `feat/factory-app` at 57b6a08, in
+  its own LXD container behind a Cloudflare Tunnel (nrvo `apps/factory/docs/deploy.md`). Google
+  sign-in; no dev login.
+- **App**: `nrvo-factory`, owned by nrvo-ai, created with the `create-github-app` tool (PR #14),
+  installed from Factory's Setup page on all nrvo-ai repos and claimed by the person's team.
+- **Repo**: `nrvo-ai/factory-smoke`, public, `main` protected (1 approving review, stale reviews
+  dismissed, no force push or deletion, admins not enforced).
+- **Account**: the person's own, with a personal access token from Setup, piped into
+  `claude plugin configure --values-stdin` from a 0600 file.
+- **Plugin**: installed at user scope from this worktree (a directory marketplace, so Claude Code
+  reads it from the folder). The orchestrator ran in `tmux -L afprod` with `ANTHROPIC_MODEL=sonnet`
+  and `claude --model sonnet`, in a scratch git repo. Trust: Yes. Allow rules: Add them.
+
+#### Timeline
+
+| Time (UTC) | Event |
+|---|---|
+| 07:41 | `/agent-factory:orchestrate`: registered, reconciled, idle |
+| 07:46:18 | Issue #1 "Add a short Contributing section to the README", `@agent build this` |
+| 07:46:20 | Delivered (202). The card was made **held** (finding 1) |
+| ~07:50 | The person approves it on Held, and makes their org membership public |
+| 07:50:16 | Orchestrator claims it and starts the lead; draft PR #2 by `app/nrvo-factory` |
+| ~07:55 | Card → In review. Commits authored by the wrong account (finding 2) |
+| 08:03:40 | Fix pushed (17b92fa) |
+| 08:09:52 | Issue #3 "Add a short Support section to the README", `@agent build this` |
+| 08:10:04 | Lead started (12 s, no hold); draft PR #4, label at 08:10:29 |
+| 08:14:03 | kwcantrell: "make it one sentence" |
+| 08:14:21 | Lead pushes `c69195f` and replies (18 s) |
+| 08:15:17 | kwcantrell marks PR #4 ready; approves at 08:16:55 |
+| 08:17:02 | Lead replies to the approval, saying the PR "is still a draft" (finding 3) |
+| 08:17:26 | Merged by kwcantrell; card `merged`; the lead's tmux session is gone |
+
+#### Checks
+
+- **Webhooks through the tunnel**: every delivery answered 202. A signed ping redelivered after
+  setup got 202.
+- **Commit author (after the fix)**: PR #4's commits are `nrvo-factory[bot]
+  <368472481+nrvo-factory[bot]@users.noreply.github.com>`, which GitHub links to the App's bot
+  account (type Bot).
+- **Lead isolation**: as before. The sandbox is on, with 16 deny rules and 6 `denyRead` paths, and
+  the clone's only credential helper is the factory's (after an empty reset).
+- **#11 (orchestrator key)**: the key is in neither the orchestrator's transcript nor its pane
+  log. Neither contains a `fak_` substring.
+- **Merge**: only the person merged. `main` needs an approval the bot can't give.
+
+#### Findings
+
+1. **A private org member's request was held** (Factory). GitHub reports a member whose
+   membership is private as `CONTRIBUTOR` on a public repo. Factory trusts only `OWNER`, `MEMBER`
+   and `COLLABORATOR`, so it held the person's own `@agent` issue, and the orchestrator never saw
+   it. Approving it on Held, or making the membership public, unblocks it. Fixed in Factory
+   (nrvo `feat/factory-app` 2cdda90): the worker asks GitHub whether such a sender is an org
+   member (the App has Members: read) before holding.
+2. **Leads committed as an unrelated GitHub account** (plugin). The fixed author
+   `agent-factory[bot] <agent-factory@users.noreply.github.com>` is linked by GitHub to the
+   organization `agent-factory`, which has nothing to do with the factory. Fixed in 17b92fa: the
+   launcher looks up the App's bot account (spec, "Changes during the build").
+3. **A stale "still a draft" reply again** (plugin; Part 2 finding 6). The lead answered the
+   approval 1m45s after the person marked the PR ready. It should check `isDraft` before saying so.
+4. **A merged lead's folder is still not pruned on its own** (#10).
+5. **The leads' tmux sessions started on the default tmux server**, not the orchestrator's
+   `-L afprod` server as in Part 2. Harmless, but `tmux -L <name> ls` doesn't show them.
