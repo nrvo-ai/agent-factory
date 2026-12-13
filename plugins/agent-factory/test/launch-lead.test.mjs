@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +23,12 @@ const GH_TOKEN = 'ghs_GITHUBSECRET';
 const PAT = 'fpat_PERSONSECRET';
 const SECRETS = [ORC_KEY, LEAD_KEY, GH_TOKEN, PAT, Buffer.from(`x-access-token:${GH_TOKEN}`).toString('base64')];
 
+const PERSON_AUTH_VARS = [
+  'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
+  'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_SSH', 'GIT_SSH_COMMAND',
+];
+// What the pane command runs before `claude`.
+const LEAD_ENV = ['env', ...PERSON_AUTH_VARS.flatMap((v) => ['-u', v]), 'GIT_ASKPASS=', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1'];
 const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'af-launch-')));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: cleanGitEnv() }).trim();
 function cleanGitEnv(extra = {}) {
@@ -137,6 +143,7 @@ const launch = (s, extra = {}) =>
     dataDir: s.dataDir,
     exec: s.exec,
     home: s.home,
+    claudeConfigDir: null,
     ...extra,
   });
 
@@ -221,7 +228,7 @@ test('creates the clone, worktree, lead file, settings and exclude, and starts t
     assert.equal(tmux.length, 1);
     assert.deepEqual(tmux[0].args, [
       'new-session', '-d', '-s', 'af-csv-export', '-c', worktree,
-      'env', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1',
+      ...LEAD_ENV,
       'claude', '--permission-mode', 'auto', 'You are a factory lead. Run /agent-factory:lead.',
     ]);
     assert.equal(s.calls.at(-1), tmux[0]);
@@ -403,9 +410,11 @@ test('lead settings deny force-push, merge and ready, and allow the Factory host
 
 test('relaunch continues the session, and refuses after two relaunches within an hour', async () => {
   const root = tmp();
-  const worktree = join(root, 'wt');
+  const worktree = join(root, 'clones', 'o', 'r', '.claude', 'worktrees', 'af-x');
   const orchestratorDir = join(root, 'orc');
   writeSettings(join(orchestratorDir, STATE_FILE), { role: 'orchestrator', clones_dir: join(root, 'clones'), trust_clones: true });
+  mkdirSync(join(orchestratorDir, '.claude', 'agent-factory'), { recursive: true });
+  writeFileSync(join(orchestratorDir, '.claude', 'agent-factory', 'leads.json'), JSON.stringify([worktree]));
   writeSettings(join(worktree, STATE_FILE), {
     role: 'lead', lead_id: 'lead_1', key: LEAD_KEY, card_id: 'card_1', repo: 'o/r', tmux_session: 'af-x', status: 'building', orchestrator_dir: orchestratorDir,
   });
@@ -421,11 +430,11 @@ test('relaunch continues the session, and refuses after two relaunches within an
   };
   const t0 = Date.parse('2026-12-13T10:00:00Z');
 
-  const relaunch = (now) => relaunchLead({ worktree, pluginRoot: PLUGIN_ROOT, dataDir: '/data', exec, home: root, now });
+  const relaunch = (now) => relaunchLead({ worktree, orchestratorDir, pluginRoot: PLUGIN_ROOT, dataDir: '/data', exec, home: root, claudeConfigDir: null, now });
   const first = await relaunch(t0);
   assert.deepEqual(first, { tmuxSession: 'af-x', relaunched: true, crashedTwice: false });
   const starts = () => calls.filter((c) => c.args[0] === 'new-session');
-  assert.deepEqual(starts()[0].args, ['new-session', '-d', '-s', 'af-x', '-c', worktree, 'env', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', 'claude', '--continue', '--permission-mode', 'auto']);
+  assert.deepEqual(starts()[0].args, ['new-session', '-d', '-s', 'af-x', '-c', worktree, ...LEAD_ENV, 'claude', '--continue', '--permission-mode', 'auto']);
   assert.deepEqual(readSettings(join(worktree, STATE_FILE)).data.relaunches, ['2026-12-13T10:00:00.000Z']);
 
   // A session that is still running is left alone.
@@ -467,12 +476,28 @@ test('the CLI exits 1 with a message on bad input', async () => {
   }
 });
 
-// The env assignments the tmux command puts in front of `claude`.
+// What the tmux pane command's `env` does before `claude`: { unset: [...], set: {...} }.
 function sessionEnv(args) {
   const from = args.indexOf('env') + 1;
   const to = args.indexOf('claude');
   assert.ok(from > 0 && to > from, args.join(' '));
-  return Object.fromEntries(args.slice(from, to).map((a) => a.split(/=(.*)/s).slice(0, 2)));
+  const unset = [];
+  const set = {};
+  const parts = args.slice(from, to);
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i] === '-u') unset.push(parts[++i]);
+    else {
+      const [k, v] = parts[i].split(/=(.*)/s);
+      set[k] = v;
+    }
+  }
+  return { unset, set };
+}
+// Applies a sessionEnv to an environment, as `env` would.
+function applySessionEnv(base, { unset, set }) {
+  const env = { ...base };
+  for (const k of unset) delete env[k];
+  return { ...env, ...set };
 }
 
 test('the lead session ignores the person\'s git identity and url rewrites', async () => {
@@ -482,12 +507,12 @@ test('the lead session ignores the person\'s git identity and url rewrites', asy
     writeFileSync(join(s.home, '.gitconfig'), '[user]\n\tname = Person\n\temail = person@example.com\n[url "/elsewhere/"]\n\tinsteadOf = https://github.com/\n');
     const { worktree } = await launch(s);
     const start = s.calls.find((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
-    const sessionVars = sessionEnv(start.args);
-    assert.deepEqual(sessionVars, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
+    const session = sessionEnv(start.args);
+    assert.deepEqual(session.set, { GIT_ASKPASS: '', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' });
 
     // git as the lead session runs it: the person's HOME, plus the session's env.
-    const env = { ...process.env, HOME: s.home, ...sessionVars };
-    for (const k of Object.keys(env)) if (/^GIT_CONFIG_(COUNT|KEY_|VALUE_|PARAMETERS)/.test(k)) delete env[k];
+    const env = applySessionEnv({ ...process.env, HOME: s.home }, session);
+    for (const k of Object.keys(env)) if (/^GIT_CONFIG_(KEY_|VALUE_)/.test(k)) delete env[k];
     const leadGit = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8', env }).trim();
     leadGit('commit', '-q', '--allow-empty', '-m', 'work');
     assert.equal(leadGit('log', '-1', '--format=%an <%ae>|%cn <%ce>'), 'agent-factory[bot] <agent-factory@users.noreply.github.com>|agent-factory[bot] <agent-factory@users.noreply.github.com>');
@@ -545,7 +570,7 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
     s.sessions.delete(tmuxSession);
     const newRoot = join(s.root, 'plugin-v2');
     const newData = join(s.root, 'data-v2');
-    const out = await relaunchLead({ worktree, pluginRoot: newRoot, dataDir: newData, exec: s.exec, home: s.home, now: Date.now() });
+    const out = await relaunchLead({ worktree, orchestratorDir: s.orchestratorDir, pluginRoot: newRoot, dataDir: newData, exec: s.exec, home: s.home, claudeConfigDir: null, now: Date.now() });
     assert.equal(out.relaunched, true);
     const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
       .replace(/\n$/, '')
@@ -658,7 +683,7 @@ test('relaunch applies the same trust check', async () => {
     writeFileSync(claudeJson(s), JSON.stringify({ projects: {} }));
     const starts = () => s.calls.filter((c) => c.cmd === 'tmux' && c.args[0] === 'new-session').length;
     await assert.rejects(
-      relaunchLead({ worktree, pluginRoot: PLUGIN_ROOT, dataDir: s.dataDir, exec: s.exec, home: s.home }),
+      relaunchLead({ worktree, orchestratorDir: s.orchestratorDir, pluginRoot: PLUGIN_ROOT, dataDir: s.dataDir, exec: s.exec, home: s.home, claudeConfigDir: null }),
       (e) => e.message.startsWith(TRUST_REASON(s.clone)),
     );
     assert.equal(starts(), 1);
@@ -666,10 +691,122 @@ test('relaunch applies the same trust check', async () => {
     assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), { projects: {} });
     // Trusted again: relaunch starts it.
     writeFileSync(claudeJson(s), JSON.stringify({ projects: { [s.clone]: { hasTrustDialogAccepted: true } } }));
-    const out = await relaunchLead({ worktree, pluginRoot: PLUGIN_ROOT, dataDir: s.dataDir, exec: s.exec, home: s.home });
+    const out = await relaunchLead({ worktree, orchestratorDir: s.orchestratorDir, pluginRoot: PLUGIN_ROOT, dataDir: s.dataDir, exec: s.exec, home: s.home, claudeConfigDir: null });
     assert.equal(out.relaunched, true);
     assert.equal(starts(), 2);
   } finally {
     await s.f.close();
   }
+});
+
+test('the person\'s askpass, SSH agent and tokens never reach the launcher\'s git or the lead session', async () => {
+  const s = await setup();
+  const record = join(s.root, 'askpass-ran');
+  const askpass = join(s.root, 'askpass');
+  writeFileSync(askpass, `#!/bin/sh\necho "$1" >> '${record}'\necho PERSONSECRET\n`);
+  chmodSync(askpass, 0o755);
+  const personVars = {
+    GIT_ASKPASS: askpass, SSH_ASKPASS: askpass, SSH_AUTH_SOCK: '/tmp/person-agent.sock', GIT_SSH: 'ssh', GIT_SSH_COMMAND: 'ssh -i person',
+    GH_TOKEN: 'gho_PERSON', GITHUB_TOKEN: 'ghp_PERSON', GH_ENTERPRISE_TOKEN: 'ent_PERSON', GITHUB_ENTERPRISE_TOKEN: 'ent2_PERSON',
+    GIT_CONFIG_PARAMETERS: "'core.askpass'='" + askpass + "'",
+  };
+  const saved = Object.fromEntries(Object.keys(personVars).map((k) => [k, process.env[k]]));
+  Object.assign(process.env, personVars);
+  try {
+    const { worktree } = await launch(s);
+    // The launcher's git: none of the person's variables, an empty GIT_ASKPASS.
+    const gitCalls = s.calls.filter((c) => c.cmd === 'git');
+    assert.ok(gitCalls.length > 0);
+    for (const c of gitCalls) {
+      for (const k of PERSON_AUTH_VARS) {
+        // The launcher's own token header is the only env config allowed.
+        if (k === 'GIT_CONFIG_COUNT' && k in c.opts.env) {
+          assert.equal(c.opts.env.GIT_CONFIG_COUNT, '1');
+          assert.equal(c.opts.env.GIT_CONFIG_KEY_0, 'http.https://github.com/.extraHeader');
+        } else assert.equal(k in c.opts.env, false, `${k} in env of git ${c.args.join(' ')}`);
+      }
+      assert.equal(c.opts.env.GIT_ASKPASS, '');
+    }
+    // A credential request no helper answers (not github.com), under the launcher's git env:
+    // git fails without falling back to the person's askpass.
+    const fetchEnv = gitCalls.find((c) => c.args.includes('fetch')).opts.env;
+    const ask = (env) => run('git', ['credential', 'fill'], { cwd: s.clone, env, input: 'protocol=https\nhost=example.com\n\n' });
+    const r = await ask(fetchEnv);
+    assert.notEqual(r.status, 0);
+    assert.equal(existsSync(record), false);
+    // The lead session's env blanks GIT_ASKPASS and unsets the rest: the same request fails too.
+    const start = s.calls.find((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
+    const session = sessionEnv(start.args);
+    assert.deepEqual(session.unset, PERSON_AUTH_VARS);
+    const leadEnv = applySessionEnv({ ...process.env, HOME: s.home, GIT_TERMINAL_PROMPT: '0' }, session);
+    const l = await run('git', ['credential', 'fill'], { cwd: worktree, env: leadEnv, input: 'protocol=https\nhost=example.com\n\n' });
+    assert.notEqual(l.status, 0);
+    assert.equal(existsSync(record), false);
+    for (const k of PERSON_AUTH_VARS) assert.equal(k in leadEnv, false);
+    // Control: with the person's GIT_ASKPASS left in place, git does run it (the check is live).
+    const c = await ask({ ...fetchEnv, GIT_ASKPASS: askpass });
+    assert.equal(c.status, 0);
+    assert.equal(existsSync(record), true);
+  } finally {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    await s.f.close();
+  }
+});
+
+test('relaunch takes trust and paths from the calling orchestrator, never the lead file', async () => {
+  const s = await setup({ trustClones: false });
+  try {
+    writeFileSync(claudeJson(s), JSON.stringify({ projects: { [s.clone]: { hasTrustDialogAccepted: true } } }));
+    const { worktree, tmuxSession } = await launch(s);
+    s.sessions.delete(tmuxSession);
+    writeFileSync(claudeJson(s), JSON.stringify({ projects: {} }));
+    // The lead points its file at an orchestrator of its own making that grants trust.
+    const fakeOrc = join(s.root, 'fake-orc');
+    writeSettings(join(fakeOrc, STATE_FILE), { role: 'orchestrator', clones_dir: join(s.root, 'clones'), trust_clones: true });
+    const leadFile = join(worktree, STATE_FILE);
+    const lead = readSettings(leadFile);
+    writeSettings(leadFile, { ...lead.data, orchestrator_dir: fakeOrc }, lead.body);
+    const args = { worktree, orchestratorDir: s.orchestratorDir, pluginRoot: PLUGIN_ROOT, dataDir: s.dataDir, exec: s.exec, home: s.home, claudeConfigDir: null };
+    await assert.rejects(relaunchLead(args), (e) => e.message.startsWith(TRUST_REASON(s.clone)));
+    assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), { projects: {} });
+    const starts = () => s.calls.filter((c) => c.cmd === 'tmux' && c.args[0] === 'new-session').length;
+    assert.equal(starts(), 1);
+    // A caller naming the lead's chosen orchestrator is refused: that one never listed it.
+    await assert.rejects(relaunchLead({ ...args, orchestratorDir: fakeOrc }), /not a lead of the orchestrator/);
+    assert.deepEqual(JSON.parse(readFileSync(claudeJson(s), 'utf8')), { projects: {} });
+    // A lead file naming a repo outside the clone layout is refused.
+    for (const repo of ['../x', 'o/..', 'a/b/c']) {
+      writeSettings(leadFile, { ...lead.data, repo }, lead.body);
+      await assert.rejects(relaunchLead(args), /no usable repo/);
+    }
+    // A worktree not listed by the orchestrator is refused.
+    await assert.rejects(relaunchLead({ ...args, worktree: join(s.clone, '.claude', 'worktrees', 'af-other') }), /not a lead of the orchestrator/);
+    assert.equal(starts(), 1);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('~/.claude.json honours CLAUDE_CONFIG_DIR and keeps a symlink a symlink', () => {
+  const home = tmp();
+  const clonesDir = join(home, 'clones');
+  const clone = join(clonesDir, 'o', 'r');
+  // CLAUDE_CONFIG_DIR set: the file there, not in home.
+  const configDir = join(home, 'cfg');
+  mkdirSync(configDir);
+  assert.equal(ensureCloneTrust({ home, clone, clonesDir, grant: true, claudeConfigDir: configDir }), true);
+  assert.deepEqual(JSON.parse(readFileSync(join(configDir, '.claude.json'), 'utf8')), { projects: { [clone]: { hasTrustDialogAccepted: true } } });
+  assert.equal(existsSync(join(home, '.claude.json')), false);
+  // A symlinked ~/.claude.json: the target is updated, the link stays.
+  const target = join(home, 'dotfiles', 'claude.json');
+  mkdirSync(dirname(target));
+  writeFileSync(target, JSON.stringify({ theme: 'dark' }), { mode: 0o600 });
+  symlinkSync(target, join(home, '.claude.json'));
+  assert.equal(ensureCloneTrust({ home, clone, clonesDir, grant: true, claudeConfigDir: null }), true);
+  assert.equal(lstatSync(join(home, '.claude.json')).isSymbolicLink(), true);
+  assert.deepEqual(JSON.parse(readFileSync(target, 'utf8')), { theme: 'dark', projects: { [clone]: { hasTrustDialogAccepted: true } } });
+  assert.equal(ensureCloneTrust({ home, clone, clonesDir, grant: false, claudeConfigDir: null }), true);
 });
