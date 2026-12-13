@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { createVerify, generateKeyPairSync } from 'node:crypto';
 import { createServer } from 'node:http';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { buildManifest, envLines, exchange, mergeEnvFile, runServer } from '../scripts/lib/app-manifest.mjs';
+import { appJwt, buildManifest, compareApp, envLines, EVENTS, exchange, mergeEnvFile, PERMISSIONS, runServer } from '../scripts/lib/app-manifest.mjs';
 
 const SCRIPT = new URL('../scripts/create-github-app.mjs', import.meta.url).pathname;
 
@@ -316,4 +317,99 @@ test('the CLI refuses missing arguments with exit 2', async () => {
   const r = await runCli(['--name', 'n'], { input: '' });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /--webhook-url/);
+});
+
+// Task 2: --verify.
+
+const { privateKey, publicKey } = generateKeyPairSync('rsa', {
+  modulusLength: 2048,
+  privateKeyEncoding: { type: 'pkcs1', format: 'pem' },
+  publicKeyEncoding: { type: 'spki', format: 'pem' },
+});
+
+// Checks an App JWT against the test key; returns its payload, or null.
+function checkJwt(jwt) {
+  const [h, p, sig] = String(jwt).split('.');
+  const head = JSON.parse(Buffer.from(h, 'base64url'));
+  if (head.alg !== 'RS256') return null;
+  const ok = createVerify('RSA-SHA256').update(`${h}.${p}`).verify(publicKey, Buffer.from(sig, 'base64url'));
+  return ok ? JSON.parse(Buffer.from(p, 'base64url')) : null;
+}
+
+// A fake GitHub answering GET /app for a JWT signed by the test key with iss 4242.
+async function fakeAppApi(t, app) {
+  const seen = [];
+  const server = createServer((req, res) => {
+    const jwt = (req.headers.authorization ?? '').replace(/^Bearer /, '');
+    const payload = checkJwt(jwt);
+    seen.push({ url: req.url, payload });
+    const good = req.method === 'GET' && req.url === '/app' && payload?.iss === '4242';
+    res.writeHead(good ? 200 : 401, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(good ? app : { message: 'A JSON web token could not be decoded' }));
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  t.after(() => new Promise((r) => server.close(r)));
+  return { url: `http://127.0.0.1:${server.address().port}`, seen };
+}
+
+const FULL_APP = { id: 4242, slug: 'factory-dev-test', permissions: { ...PERMISSIONS }, events: [...EVENTS] };
+
+function verifyEnv(t) {
+  const home = tempDir(t);
+  const key = join(home, 'k.pem');
+  writeFileSync(key, privateKey, { mode: 0o600 });
+  const env = join(home, '.env.factory');
+  writeFileSync(env, `DEV_LOGIN=1\nGITHUB_APP_ID=4242\nGITHUB_APP_PRIVATE_KEY_PATH=${key}\nGITHUB_APP_CLIENT_SECRET=clsec-SECRET-2\n`, { mode: 0o600 });
+  return env;
+}
+
+test('appJwt is RS256 with the App id as iss and a short life', () => {
+  const now = Date.parse('2026-12-13T00:00:00Z');
+  const payload = checkJwt(appJwt(4242, privateKey, now));
+  assert.equal(payload.iss, '4242');
+  assert.equal(payload.iat, now / 1000 - 60);
+  assert.ok(payload.exp - payload.iat <= 600);
+});
+
+test('compareApp reports missing and too-low permissions and missing events', () => {
+  const rows = compareApp({ permissions: { ...PERMISSIONS, members: undefined, contents: 'read', checks: 'write' }, events: EVENTS.filter((e) => e !== 'push') });
+  const bad = rows.filter((r) => !r.ok).map((r) => `${r.kind} ${r.name} ${r.got}`);
+  assert.deepEqual(bad, ['permission contents read', 'permission members null', 'event push null']);
+  assert.ok(compareApp(FULL_APP).every((r) => r.ok));
+});
+
+test('--verify signs a JWT, calls GET /app and passes a matching App', async (t) => {
+  const gh = await fakeAppApi(t, FULL_APP);
+  const r = await runCli(['--verify', '--env', verifyEnv(t), '--api-url', gh.url], { input: '' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(gh.seen.length, 1);
+  assert.equal(gh.seen[0].payload.iss, '4242');
+  assert.match(r.stdout, /^permission\s+contents\s+write\s+write\s+ok$/m);
+  assert.match(r.stdout, /^event\s+push\s+on\s+on\s+ok$/m);
+  assert.match(r.stdout, /factory-dev-test \(4242\): pass/);
+  assertNoSecret(r.stdout + r.stderr);
+  assert.ok(!(r.stdout + r.stderr).includes('PRIVATE KEY'));
+});
+
+test('--verify reports missing permissions and events and exits 1', async (t) => {
+  const gh = await fakeAppApi(t, { ...FULL_APP, permissions: { ...PERMISSIONS, members: undefined }, events: EVENTS.slice(1) });
+  const r = await runCli(['--verify', '--env', verifyEnv(t), '--api-url', gh.url], { input: '' });
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /^permission\s+members\s+read\s+-\s+MISSING$/m);
+  assert.match(r.stdout, /^event\s+issues\s+on\s+-\s+MISSING$/m);
+  assert.match(r.stdout, /: fail \(2 missing\)/);
+});
+
+test('--verify fails cleanly when GitHub refuses the JWT or the env file is incomplete', async (t) => {
+  const gh = await fakeAppApi(t, FULL_APP);
+  const env = verifyEnv(t);
+  writeFileSync(env, readFileSync(env, 'utf8').replace('GITHUB_APP_ID=4242', 'GITHUB_APP_ID=7'));
+  const refused = await runCli(['--verify', '--env', env, '--api-url', gh.url], { input: '' });
+  assert.equal(refused.status, 1);
+  assert.match(refused.stderr, /HTTP 401/);
+  writeFileSync(env, 'DEV_LOGIN=1\n');
+  const missing = await runCli(['--verify', '--env', env, '--api-url', gh.url], { input: '' });
+  assert.equal(missing.status, 1);
+  assert.match(missing.stderr, /GITHUB_APP_ID/);
+  assertNoSecret(refused.stdout + refused.stderr + missing.stdout + missing.stderr);
 });

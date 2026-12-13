@@ -11,6 +11,9 @@
 //   create-github-app.mjs --code --env <path> [--key-file <path>]
 //     The same without the server: reads the code, or the callback URL the browser landed on,
 //     from stdin. Never pass the code as an argument.
+//   create-github-app.mjs --verify --env <path>
+//     Signs an App JWT with the key the env file names, calls GET /app, and prints a table of the
+//     App's permissions and events against the manifest. Exit 1 when any is missing.
 //
 // The env file option is --env, not --env-file: Node 26 reads any --env-file in a script's
 // arguments as its own and exits when that file doesn't exist yet.
@@ -23,13 +26,14 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { parseArgs } from 'node:util';
-import { buildManifest, codeFrom, envLines, exchange, mergeEnvFile, runServer } from './lib/app-manifest.mjs';
+import { buildManifest, codeFrom, compareApp, envLines, exchange, fetchApp, mergeEnvFile, parseEnvFile, runServer } from './lib/app-manifest.mjs';
 import { writeAtomic } from './lib/settings.mjs';
 
 const USAGE = `usage:
   create-github-app.mjs --name <app name> --webhook-url <url> --env <path>
       [--public-url <url>] [--key-file <path>] [--owner <org>] [--port <n>]
-  create-github-app.mjs --code --env <path> [--key-file <path>]   (code or callback URL on stdin)`;
+  create-github-app.mjs --code --env <path> [--key-file <path>]   (code or callback URL on stdin)
+  create-github-app.mjs --verify --env <path>`;
 
 class UsageError extends Error {}
 
@@ -48,6 +52,7 @@ function options(argv) {
         owner: { type: 'string' },
         port: { type: 'string', default: '8799' },
         code: { type: 'boolean', default: false },
+        verify: { type: 'boolean', default: false },
         'timeout-ms': { type: 'string', default: String(15 * 60_000) },
         'api-url': { type: 'string', default: 'https://api.github.com' },
       },
@@ -61,7 +66,8 @@ function options(argv) {
     throw new UsageError(o.code ? 'pass the code on stdin, never as an argument' : 'unexpected argument');
   }
   if (!o.env) throw new UsageError('--env is required');
-  if (!o.code) {
+  if (o.code && o.verify) throw new UsageError('--code and --verify go separately');
+  if (!o.code && !o.verify) {
     if (!o.name || !o.name.trim()) throw new UsageError('--name is required');
     if (!o['webhook-url']) throw new UsageError('--webhook-url is required');
     for (const k of ['webhook-url', 'public-url']) {
@@ -119,8 +125,33 @@ function writeFiles(app, o) {
   return keyFile;
 }
 
+// Checks the App the env file names. Prints only names, ids and permission levels.
+async function verify(o) {
+  if (!existsSync(o.envFile)) throw new Error(`no env file at ${o.envFile}`);
+  const env = parseEnvFile(readFileSync(o.envFile, 'utf8'));
+  for (const k of ['GITHUB_APP_ID', 'GITHUB_APP_PRIVATE_KEY_PATH']) {
+    if (!env[k]) throw new Error(`${k} is not set in ${o.envFile}`);
+  }
+  let pem;
+  try {
+    pem = readFileSync(resolve(env.GITHUB_APP_PRIVATE_KEY_PATH), 'utf8');
+  } catch {
+    throw new Error('cannot read the key file GITHUB_APP_PRIVATE_KEY_PATH names');
+  }
+  const app = await fetchApp({ appId: env.GITHUB_APP_ID, pem, apiUrl: o['api-url'] });
+  const rows = compareApp(app);
+  const w = Math.max(...rows.map((r) => r.name.length));
+  for (const r of rows) {
+    process.stdout.write(`${r.kind.padEnd(10)} ${r.name.padEnd(w)}  ${r.want.padEnd(5)}  ${String(r.got ?? '-').padEnd(5)}  ${r.ok ? 'ok' : r.got ? 'TOO LOW' : 'MISSING'}\n`);
+  }
+  const bad = rows.filter((r) => !r.ok).length;
+  process.stdout.write(`${app.slug} (${app.id}): ${bad ? `fail (${bad} missing)` : 'pass'}\n`);
+  return bad ? 1 : 0;
+}
+
 async function main(argv) {
   const o = options(argv);
+  if (o.verify) return verify(o);
   const code = o.code ? codeFrom((await readStdin()).split('\n')[0]) : await codeFromServer(o);
   const app = await exchange(code, { apiUrl: o['api-url'] });
   const keyFile = writeFiles(app, o);
@@ -129,7 +160,7 @@ async function main(argv) {
 }
 
 main(process.argv.slice(2)).then(
-  () => process.exit(0),
+  (status) => process.exit(status ?? 0),
   (e) => {
     if (e instanceof UsageError) {
       process.stderr.write(`create-github-app: ${e.message}\n${USAGE}\n`);

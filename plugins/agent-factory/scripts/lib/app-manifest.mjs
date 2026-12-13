@@ -4,6 +4,7 @@
 // Secrets here: the manifest `code`, the private key, the webhook secret and the client secret.
 // None of them is ever printed, logged, put in an error message or put on a command line.
 
+import { createSign } from 'node:crypto';
 import { createServer } from 'node:http';
 
 export const PERMISSIONS = {
@@ -219,4 +220,55 @@ export async function runServer({ port = 8799, state, manifest, owner, timeoutMs
     () => close(),
   );
   return { url: `http://127.0.0.1:${actualPort}/`, port: actualPort, done, close };
+}
+
+const b64url = (v) => Buffer.from(typeof v === 'string' ? v : JSON.stringify(v)).toString('base64url');
+
+// An App JWT (RS256), valid for 9 minutes from 60 s ago, as GitHub recommends for clock drift.
+export function appJwt(appId, pem, now = Date.now()) {
+  const iat = Math.floor(now / 1000) - 60;
+  const head = `${b64url({ alg: 'RS256', typ: 'JWT' })}.${b64url({ iat, exp: iat + 600, iss: String(appId) })}`;
+  const sig = createSign('RSA-SHA256').update(head).sign(pem).toString('base64url');
+  return `${head}.${sig}`;
+}
+
+const LEVEL = { read: 1, write: 2, admin: 3 };
+
+// Rows comparing an App (GitHub's GET /app reply) with the manifest: { kind, name, want, got, ok }.
+export function compareApp(app) {
+  const rows = [];
+  for (const [name, want] of Object.entries(PERMISSIONS)) {
+    const got = app?.permissions?.[name] ?? null;
+    rows.push({ kind: 'permission', name, want, got, ok: (LEVEL[got] ?? 0) >= LEVEL[want] });
+  }
+  const events = new Set(Array.isArray(app?.events) ? app.events : []);
+  for (const name of EVENTS) rows.push({ kind: 'event', name, want: 'on', got: events.has(name) ? 'on' : null, ok: events.has(name) });
+  return rows;
+}
+
+// GET /app as the App, with a JWT signed by its key. Errors never quote the reply.
+export async function fetchApp({ appId, pem, apiUrl = 'https://api.github.com', fetchImpl = fetch }) {
+  let jwt;
+  try {
+    jwt = appJwt(appId, pem);
+  } catch {
+    throw new Error('cannot sign a JWT with the private key: is GITHUB_APP_PRIVATE_KEY_PATH the App\'s .pem?');
+  }
+  let res;
+  let text;
+  try {
+    res = await fetchImpl(`${apiUrl}/app`, {
+      headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${jwt}`, 'x-github-api-version': '2022-11-28' },
+      signal: AbortSignal.timeout(30_000),
+    });
+    text = await res.text();
+  } catch {
+    throw new Error('cannot reach GitHub to check the App');
+  }
+  if (!res.ok) throw new Error(`GitHub refused the App's JWT (HTTP ${res.status}): check GITHUB_APP_ID and the key`);
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error('GitHub sent an unexpected reply to GET /app');
+  }
 }
