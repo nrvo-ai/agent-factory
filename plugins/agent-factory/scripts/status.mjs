@@ -1,10 +1,14 @@
 // The leads this orchestrator launched on this machine, one line each:
-//   <feature>  <lane>  tmux:<alive|gone>  seen:<age>  <folder>
+//   <feature>  <lane>  lead:<active|parked|retired|?>  tmux:<alive|gone>  seen:<age>  <folder>
 //   node status.mjs <orchestratorDir> <dataDir> [--prune]
-// The lane and last heartbeat come from Factory (cards.get, with the person's token from
-// <dataDir>/credentials.json); a lane Factory can't give shows as ?(<code>). With --prune, a lead
-// whose card is merged and whose tmux session is gone leaves the index and its folder is deleted
-// (only a folder at <clones_dir>/<owner>/<repo>/af-<feature>).
+// The lane, the lead's own state and its last heartbeat come from Factory (cards.get, with the
+// person's token from <dataDir>/credentials.json). The lead's state is the card's lead's when that
+// is this lead, else `retired` (a person removed it; the card may have a new lead). A lane Factory
+// can't give shows as ?(<code>), with lead:?. With --prune, a lead whose tmux session is gone
+// leaves the index and its folder is deleted (only a folder at
+// <clones_dir>/<owner>/<repo>/af-<feature>) when its card is merged, or when it is retired and
+// finished its stop steps (status stopped or done). A retired lead that didn't is kept, with a
+// `kept …` line, since its work may be only in its folder.
 
 import { execFile } from 'node:child_process';
 import { lstatSync, rmSync } from 'node:fs';
@@ -63,39 +67,47 @@ export async function leadStatus({ orchestratorDir, dataDir, exec = defaultExec,
   } catch {
     // Unreadable: nothing is pruned.
   }
-  const clonesDir = resolve(expandHome(String(orc?.clones_dir ?? DEFAULT_CLONES_DIR), home));
+  const clonesDir = resolve(orchestratorDir, expandHome(String(orc?.clones_dir ?? DEFAULT_CLONES_DIR), home));
 
   const lines = [];
   const pruned = [];
+  const why = new Map(); // pruned folder -> merged | retired
   for (const dir of dirs) {
     const lead = readLead(dir);
     if (!lead) {
-      lines.push(`${basename(dir)}  ?(no lead file)  tmux:gone  seen:never  ${dir}`);
+      lines.push(`${basename(dir)}  ?(no lead file)  lead:?  tmux:gone  seen:never  ${dir}`);
       continue;
     }
     let lane;
+    let state = '?';
     let seen = 'never';
     if (!creds) lane = '?(unauthenticated)';
     else {
       try {
         const card = await rpcImpl(creds, 'cards.get', { cardId: lead.data.card_id });
         lane = card?.lane ?? '?';
-        seen = age(card?.lead?.lastSeenAt, now);
+        const own = card?.lead?.id === lead.data.lead_id;
+        state = own ? String(card.lead.state ?? '?') : 'retired';
+        if (own) seen = age(card.lead.lastSeenAt, now);
       } catch (e) {
         lane = `?(${e?.code ?? 'error'})`;
       }
     }
     const running = await alive(exec, lead.tmuxSession);
-    lines.push(`${lead.feature}  ${lane}  tmux:${running ? 'alive' : 'gone'}  seen:${seen}  ${dir}`);
-    if (prune && orc?.role === 'orchestrator' && lane === 'merged' && !running && isFactoryLeadFolder(lead, clonesDir)) {
-      pruned.push(dir);
+    lines.push(`${lead.feature}  ${lane}  lead:${state}  tmux:${running ? 'alive' : 'gone'}  seen:${seen}  ${dir}`);
+    if (!prune || orc?.role !== 'orchestrator' || running || !isFactoryLeadFolder(lead, clonesDir)) continue;
+    if (lane === 'merged') why.set(dir, 'merged');
+    else if (state === 'retired') {
+      if (['stopped', 'done'].includes(lead.data.status)) why.set(dir, 'retired');
+      else lines.push(`kept ${lead.feature} (retired before its stop steps finished; its work may be only in the folder): ${dir}`);
     }
+    if (why.has(dir)) pruned.push(dir);
   }
   if (pruned.length) {
     writeAtomic(leadsIndexPath(orchestratorDir), `${JSON.stringify(dirs.filter((d) => !pruned.includes(d)), null, 2)}\n`);
     for (const dir of pruned) {
       rmSync(dir, { recursive: true, force: true });
-      lines.push(`pruned ${basename(dir).slice(3)} (merged): ${dir}`);
+      lines.push(`pruned ${basename(dir).slice(3)} (${why.get(dir)}): ${dir}`);
     }
   }
   return { lines, pruned };

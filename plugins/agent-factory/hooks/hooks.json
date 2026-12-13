@@ -18,7 +18,7 @@
     "Stop": [
       {
         "hooks": [
-          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/lead-stop-gate.mjs\"", "timeout": 10 }
+          { "type": "command", "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/lead-stop-gate.mjs\" \"${CLAUDE_PLUGIN_DATA}\"", "timeout": 10 }
         ]
       }
     ]

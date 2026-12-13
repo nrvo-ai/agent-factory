@@ -1,16 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readSettings } from '../scripts/lib/settings.mjs';
+import { startFakeFactory } from './fake-factory.mjs';
 
 const followUps = new URL('../scripts/check-follow-ups.mjs', import.meta.url).pathname;
 const stopGate = new URL('../scripts/lead-stop-gate.mjs', import.meta.url).pathname;
 
-function hook(script, input) {
-  return spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8' });
+// Hooks run in the lead's own session, whose environment carries the launcher's marker.
+const LEAD_ENV = { ...process.env, AGENT_FACTORY_LEAD: '1' };
+function hook(script, input, env = LEAD_ENV) {
+  return spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env });
 }
 
 function repoWith(repoFile) {
@@ -133,7 +136,7 @@ function fakeTmuxPath(session) {
     `#!/bin/sh\necho "$@" >> '${log}'\ncase "$1" in display-message) echo '${session}';; esac\nexit 0\n`,
     { mode: 0o755 },
   );
-  return { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMUX_PANE: '%7' }, log };
+  return { env: { ...LEAD_ENV, PATH: `${bin}:${process.env.PATH}`, TMUX_PANE: '%7' }, log };
 }
 const hookWithEnv = (script, input, env) =>
   spawnSync(process.execPath, [script], { input: JSON.stringify(input), encoding: 'utf8', env });
@@ -188,4 +191,68 @@ test('stop gate leaves a resumed lead running once its status is reset from park
   const r = hookWithEnv(stopGate, { cwd: dir }, t.env);
   assert.equal(r.stdout, '');
   assert.deepEqual(logLines(t.log), []);
+});
+
+test('stop gate acts only in the lead\'s own session (AGENT_FACTORY_LEAD=1)', () => {
+  // A person's own claude in a lead folder: no block, no write, no session ended.
+  const { AGENT_FACTORY_LEAD, ...personEnv } = LEAD_ENV;
+  const dir = leadRepo('status: building\n');
+  commit(dir);
+  const r = hook(stopGate, { cwd: dir }, personEnv);
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, '');
+  assert.equal(state(dir).gate_blocks, undefined);
+  const done = leadRepo('status: done\ntmux_session: af-x\n');
+  const t = fakeTmuxPath('af-x');
+  const { AGENT_FACTORY_LEAD: _, ...noMarker } = t.env;
+  hookWithEnv(stopGate, { cwd: done }, noMarker);
+  assert.deepEqual(logLines(t.log), []);
+});
+
+// Async on purpose: the fake Factory lives in this process.
+const hookAsync = (args, input, env = LEAD_ENV) =>
+  new Promise((resolve) => {
+    const c = spawn(process.execPath, [stopGate, ...args], { env });
+    let stdout = '';
+    c.stdout.on('data', (d) => (stdout += d));
+    c.on('close', (status) => resolve({ status, stdout }));
+    c.stdin.end(JSON.stringify(input));
+  });
+
+test('stop gate moves the card to blocked when it lets a lead stop with unreviewed commits', async () => {
+  const moves = [];
+  const f = await startFakeFactory({ 'cards.move': (input) => (moves.push(input), { id: input.cardId, lane: 'blocked' }) });
+  try {
+    const dataDir = mkdtempSync(join(tmpdir(), 'af-data-'));
+    writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: f.url, token: 'pat' }));
+    const dir = leadRepo('status: building\ncard_id: card_1\ngate_blocks: 2\n');
+    commit(dir);
+    const r = await hookAsync([dataDir], { cwd: dir, stop_hook_active: true });
+    assert.equal(r.status, 0);
+    assert.equal(r.stdout, '');
+    assert.equal(state(dir).status, 'blocked');
+    assert.deepEqual(moves, [{ agent: { leadId: 'l1', key: 'k1' }, cardId: 'card_1', lane: 'blocked', reason: 'stopped with unreviewed commits' }]);
+    assert.equal(f.calls[0].auth, 'Bearer pat');
+    // A block (not yet the loop guard) moves nothing.
+    const again = leadRepo('status: building\ncard_id: card_1\n');
+    commit(again);
+    await hookAsync([dataDir], { cwd: again });
+    assert.equal(moves.length, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('stop gate still lets the lead stop when Factory is unreachable', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'af-data-'));
+  // Nothing listens there.
+  writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: 'http://127.0.0.1:9', token: 'pat' }));
+  const dir = leadRepo('status: building\ncard_id: card_1\ngate_blocks: 2\n');
+  commit(dir);
+  const started = Date.now();
+  const r = await hookAsync([dataDir], { cwd: dir, stop_hook_active: true });
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, '');
+  assert.equal(state(dir).status, 'blocked');
+  assert.ok(Date.now() - started < 8000);
 });

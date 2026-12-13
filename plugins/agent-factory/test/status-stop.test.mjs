@@ -62,31 +62,38 @@ function dataDirFor(root, f) {
   return dataDir;
 }
 
-test('status lists each lead with lane and tmux state', async () => {
+test('status lists each lead with lane, its own state and tmux state', async () => {
   const s = setup([
     { feature: 'csv-export', cardId: 'card_1' },
     { feature: 'dark-mode', cardId: 'card_2', status: 'in_review' },
     { feature: 'lost-card', cardId: 'card_9' },
+    { feature: 'removed', cardId: 'card_3' },
+    { feature: 'closed-pr', cardId: 'card_4', status: 'parked' },
   ]);
   const f = await factoryWith({
-    card_1: { id: 'card_1', lane: 'building', lead: { lastSeenAt: new Date(NOW - 42_000).toISOString() } },
-    card_2: { id: 'card_2', lane: 'in_review', lead: { lastSeenAt: new Date(NOW - 3 * 3600_000).toISOString() } },
+    card_1: { id: 'card_1', lane: 'building', lead: { id: 'lead_csv-export', state: 'active', lastSeenAt: new Date(NOW - 42_000).toISOString() } },
+    card_2: { id: 'card_2', lane: 'in_review', lead: { id: 'lead_dark-mode', state: 'active', lastSeenAt: new Date(NOW - 3 * 3600_000).toISOString() } },
+    // A person removed this lead and the card has a new one: the old lead is retired.
+    card_3: { id: 'card_3', lane: 'building', lead: { id: 'lead_new', state: 'active', lastSeenAt: new Date(NOW).toISOString() } },
+    card_4: { id: 'card_4', lane: 'closed', lead: { id: 'lead_closed-pr', state: 'parked', lastSeenAt: new Date(NOW - 60_000).toISOString() } },
   });
   try {
     const tmux = fakeTmux(new Set(['af-csv-export']));
     const out = await leadStatus({ orchestratorDir: s.orchestratorDir, dataDir: dataDirFor(s.root, f), exec: tmux.exec, now: NOW });
     assert.deepEqual(out.lines, [
-      `csv-export  building  tmux:alive  seen:42s  ${s.dirs[0]}`,
-      `dark-mode  in_review  tmux:gone  seen:3h  ${s.dirs[1]}`,
-      `lost-card  ?(not_found)  tmux:gone  seen:never  ${s.dirs[2]}`,
+      `csv-export  building  lead:active  tmux:alive  seen:42s  ${s.dirs[0]}`,
+      `dark-mode  in_review  lead:active  tmux:gone  seen:3h  ${s.dirs[1]}`,
+      `lost-card  ?(not_found)  lead:?  tmux:gone  seen:never  ${s.dirs[2]}`,
+      `removed  building  lead:retired  tmux:gone  seen:never  ${s.dirs[3]}`,
+      `closed-pr  closed  lead:parked  tmux:gone  seen:1m  ${s.dirs[4]}`,
     ]);
     // tmux is asked about each session by its exact name.
     assert.deepEqual(
       tmux.calls.map((c) => c.args),
-      [['has-session', '-t', '=af-csv-export'], ['has-session', '-t', '=af-dark-mode'], ['has-session', '-t', '=af-lost-card']],
+      ['csv-export', 'dark-mode', 'lost-card', 'removed', 'closed-pr'].map((f) => ['has-session', '-t', `=af-${f}`]),
     );
     // Factory was asked with the person's token for each card.
-    assert.deepEqual(f.calls.map((c) => c.input.cardId), ['card_1', 'card_2', 'card_9']);
+    assert.deepEqual(f.calls.map((c) => c.input.cardId), ['card_1', 'card_2', 'card_9', 'card_3', 'card_4']);
   } finally {
     await f.close();
   }
@@ -229,4 +236,42 @@ test('stop leaves done and parked leads alone, and goes on past a lead it cannot
   assert.equal(state(s.dirs[1]).status, 'parked');
   assert.equal(state(s.dirs[3]).status, 'stopping');
   assert.ok(calls.every((a) => a[0] !== 'send-keys' || !['=af-shipped:', '=af-parked:'].includes(a[2])));
+});
+
+test('status --prune also removes retired leads that finished their stop steps, and flags the rest', async () => {
+  const s = setup([
+    { feature: 'removed-done', cardId: 'card_1', status: 'stopped' },
+    { feature: 'removed-mid', cardId: 'card_2', status: 'building' },
+    { feature: 'removed-running', cardId: 'card_3', status: 'stopped' },
+  ]);
+  const f = await factoryWith({
+    card_1: { id: 'card_1', lane: 'requested', lead: null },
+    card_2: { id: 'card_2', lane: 'requested', lead: null },
+    card_3: { id: 'card_3', lane: 'requested', lead: null },
+  });
+  try {
+    const tmux = fakeTmux(new Set(['af-removed-running']));
+    const out = await leadStatus({ orchestratorDir: s.orchestratorDir, dataDir: dataDirFor(s.root, f), exec: tmux.exec, now: NOW, prune: true });
+    assert.deepEqual(out.pruned, [s.dirs[0]]);
+    assert.equal(existsSync(s.dirs[0]), false);
+    assert.equal(existsSync(s.dirs[1]), true);
+    assert.deepEqual(JSON.parse(readFileSync(s.index, 'utf8')), [s.dirs[1], s.dirs[2]]);
+    assert.ok(out.lines.includes(`pruned removed-done (retired): ${s.dirs[0]}`));
+    assert.ok(out.lines.includes(`kept removed-mid (retired before its stop steps finished; its work may be only in the folder): ${s.dirs[1]}`));
+  } finally {
+    await f.close();
+  }
+});
+
+test('status takes a relative clones_dir from the orchestrator folder when pruning', async () => {
+  const s = setup([{ feature: 'shipped', cardId: 'card_1', status: 'done' }]);
+  const orcFile = join(s.orchestratorDir, STATE_FILE);
+  writeSettings(orcFile, { ...readSettings(orcFile).data, clones_dir: '../clones' });
+  const f = await factoryWith({ card_1: { id: 'card_1', lane: 'merged', lead: { id: 'lead_shipped', state: 'retired' } } });
+  try {
+    const out = await leadStatus({ orchestratorDir: s.orchestratorDir, dataDir: dataDirFor(s.root, f), exec: fakeTmux(new Set()).exec, now: NOW, prune: true });
+    assert.deepEqual(out.pruned, [s.dirs[0]]);
+  } finally {
+    await f.close();
+  }
 });
