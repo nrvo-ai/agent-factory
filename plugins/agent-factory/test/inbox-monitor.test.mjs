@@ -196,7 +196,8 @@ test('recovers after the server comes back', async () => {
   try {
     await env.run();
     assert.deepEqual(env.lines, ['factory: cannot reach Factory (unavailable), retrying', lineFor(a)]);
-    assert.deepEqual(env.sleeps, [5_000, 10_000, 20_000]);
+    // The 15 s pause after the non-empty reply, not a backoff.
+    assert.deepEqual(env.sleeps, [5_000, 10_000, 20_000, 15_000]);
   } finally {
     await env.f.close();
   }
@@ -211,7 +212,7 @@ test('recovers after the server comes back', async () => {
     await env2.run();
     const warn = 'factory: cannot reach Factory (unavailable), retrying';
     assert.deepEqual(env2.lines, [warn, warn, lineFor(b)]);
-    assert.deepEqual(env2.sleeps, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 5_000, 10_000, 20_000]);
+    assert.deepEqual(env2.sleeps, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 5_000, 10_000, 20_000, 15_000]);
   } finally {
     await env2.f.close();
   }
@@ -237,5 +238,76 @@ test('the orchestrator prints a reconcile tick every 30 minutes; a lead never do
     assert.deepEqual(lead.lines, []);
   } finally {
     await lead.f.close();
+  }
+});
+
+test('an unacked message is polled every 15 seconds, not in a tight loop', async () => {
+  const env = await setup('lead');
+  const a = msg('msg_1');
+  let served = 0;
+  // Like Factory: a delivered but unacked message comes back at once, with no long-poll wait.
+  env.f.setHandler('inbox.wait', () => {
+    if (env.clock.t > 10 * MIN) {
+      env.ac.abort();
+      return [];
+    }
+    served += 1;
+    return [a];
+  });
+  try {
+    await env.run();
+    assert.ok(served <= 41, `served ${served} inbox.wait calls in 10 min`);
+    assert.ok(env.sleeps.length > 0 && env.sleeps.every((ms) => ms === 15_000));
+    assert.deepEqual(env.lines, [lineFor(a), lineFor(a)]);
+  } finally {
+    await env.f.close();
+  }
+});
+
+test('an empty reply goes straight round without sleeping', async () => {
+  const env = await setup('lead');
+  env.f.setHandler('inbox.wait', script(env, [{}, {}, {}]));
+  try {
+    await env.run();
+    assert.deepEqual(env.sleeps, []);
+    assert.equal(waits(env.f).length, 4);
+  } finally {
+    await env.f.close();
+  }
+});
+
+test('skips malformed inbox elements and reports other exceptions as error', async () => {
+  const env = await setup('lead');
+  const a = msg('msg_1');
+  env.f.setHandler('inbox.wait', script(env, [{ messages: [null, 7, { kind: 'x' }, a] }]));
+  try {
+    await env.run();
+    assert.deepEqual(env.lines, [lineFor(a)]);
+  } finally {
+    await env.f.close();
+  }
+
+  const lines = [];
+  const ac = new AbortController();
+  let n = 0;
+  const env2 = await setup('lead');
+  try {
+    const r = await runMonitor({
+      cwd: env2.cwd,
+      dataDir: env2.dataDir,
+      out: (l) => lines.push(l),
+      now: () => 0,
+      sleep: async () => {},
+      rpcImpl: async (creds, op) => {
+        if (op !== 'inbox.wait') return { ok: true };
+        if (++n > 3) ac.abort();
+        throw new TypeError('boom');
+      },
+      signal: ac.signal,
+    });
+    assert.equal(r, 'aborted');
+    assert.deepEqual(lines, ['factory: cannot reach Factory (error), retrying']);
+  } finally {
+    await env2.f.close();
   }
 });

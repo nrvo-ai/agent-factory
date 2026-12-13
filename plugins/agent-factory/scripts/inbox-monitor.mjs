@@ -4,7 +4,7 @@
 
 import { pathToFileURL } from 'node:url';
 import { agentRef, loadCredentials, readAgent } from './lib/agent.mjs';
-import { rpc } from './lib/rpc.mjs';
+import { FactoryError, rpc } from './lib/rpc.mjs';
 
 const WAIT_SEC = 55;
 const HEARTBEAT_MS = 60_000;
@@ -13,6 +13,8 @@ const RECONCILE_MS = 30 * 60_000;
 const BACKOFF_START_MS = 5_000;
 const BACKOFF_MAX_MS = 60_000;
 const WARN_AFTER_FAILURES = 3;
+// inbox.wait returns at once while any message is unacked, so pause between such replies.
+const BUSY_PAUSE_MS = 15_000;
 
 const realSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -63,17 +65,22 @@ export async function runMonitor({ cwd, dataDir, out, now = Date.now, sleep = re
       failures = 0;
       backoff = BACKOFF_START_MS;
 
+      const list = Array.isArray(messages) ? messages : [];
       const t = now();
       for (const [id, at] of printedAt) if (t - at >= NUDGE_MS) printedAt.delete(id);
-      for (const m of Array.isArray(messages) ? messages : []) {
+      for (const m of list) {
+        if (!m || typeof m !== 'object' || typeof m.id !== 'string') continue;
         if (printedAt.has(m.id)) continue;
         out(messageLine(m));
         printedAt.set(m.id, t);
       }
+      // An empty reply means the long poll timed out: go straight round.
+      if (list.length) await sleep(BUSY_PAUSE_MS);
     } catch (e) {
       if (signal?.aborted) break;
       failures += 1;
-      if (failures === WARN_AFTER_FAILURES) out(`factory: cannot reach Factory (${e?.code ?? 'unavailable'}), retrying`);
+      const code = e instanceof FactoryError ? e.code : 'error';
+      if (failures === WARN_AFTER_FAILURES) out(`factory: cannot reach Factory (${code}), retrying`);
       await sleep(backoff);
       backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
     }
