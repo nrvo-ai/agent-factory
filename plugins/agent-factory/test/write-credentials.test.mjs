@@ -1,14 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, statSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { tempDir } from './tmp.mjs';
 
 const script = new URL('../scripts/write-credentials.mjs', import.meta.url).pathname;
 
 function run(env) {
-  const data = mkdtempSync(join(tmpdir(), 'af-cred-'));
+  const data = tempDir('af-cred-');
   const r = spawnSync(process.execPath, [script], {
     env: { PATH: process.env.PATH, CLAUDE_PLUGIN_DATA: data, ...env },
     encoding: 'utf8',

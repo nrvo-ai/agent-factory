@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, statSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { lstatSync, mkdirSync, readFileSync, statSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { readSettings, writeSettings } from '../scripts/lib/settings.mjs';
+import { tempDir } from './tmp.mjs';
 
 test('settings round-trips data and body and writes 0600', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'af-settings-'));
+  const dir = tempDir('af-settings-');
   const file = join(dir, '.claude', 'x.local.md');
   const data = { role: 'lead', pr_number: 112, plan_first: false, label: 'lead:csv-export', n: null };
   writeSettings(file, data, 'body text\n');
@@ -17,7 +17,7 @@ test('settings round-trips data and body and writes 0600', () => {
 });
 
 test('writeSettings never writes through a symlink planted at a temp name', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'af-settings-'));
+  const dir = tempDir('af-settings-');
   const file = join(dir, '.claude', 'x.local.md');
   mkdirSync(join(dir, '.claude'));
   const target = join(dir, 'target');
@@ -41,7 +41,7 @@ test('writeSettings never writes through a symlink planted at a temp name', () =
 });
 
 test('writeSettings leaves no temp file behind when the write fails', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'af-settings-'));
+  const dir = tempDir('af-settings-');
   const file = join(dir, '.claude', 'x.local.md');
   mkdirSync(file, { recursive: true }); // a folder where the file should go: the rename fails
   assert.throws(() => writeSettings(file, { role: 'lead' }));

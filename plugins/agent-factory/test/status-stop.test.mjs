@@ -1,15 +1,15 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STATE_FILE } from '../scripts/lib/agent.mjs';
 import { readSettings, writeSettings } from '../scripts/lib/settings.mjs';
 import { leadStatus } from '../scripts/status.mjs';
 import { stopLeads } from '../scripts/stop.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
+import { tempDir } from './tmp.mjs';
 
-const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'af-status-')));
+const tmp = () => realpathSync(tempDir('af-status-'));
 const NOW = Date.parse('2026-12-13T12:00:00Z');
 
 // An orchestrator folder whose leads.json lists one lead folder per entry of `leads`

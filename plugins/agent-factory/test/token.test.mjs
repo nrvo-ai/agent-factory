@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { writeSettings } from '../scripts/lib/settings.mjs';
@@ -12,11 +11,12 @@ import { leadToken } from '../scripts/lib/token.mjs';
 import { credentialHelperCommand } from '../scripts/launch-lead.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
 import { localhostCert, startRecordingProxy } from './recording-proxy.mjs';
+import { tempDir } from './tmp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const HELPER = join(here, '..', 'scripts', 'git-credential-factory');
 const GH = join(here, '..', 'scripts', 'gh-factory');
-const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'af-token-')));
+const tmp = () => realpathSync(tempDir('af-token-'));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim();
 
 // A repo with one commit, a linked worktree holding a lead state file, and a data dir.

@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -11,6 +10,7 @@ import { readSettings, writeSettings } from '../scripts/lib/settings.mjs';
 import { leadSettings } from '../scripts/lib/lead-settings.mjs';
 import { ensureCloneTrust, launchLead, relaunchLead } from '../scripts/launch-lead.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
+import { tempDir } from './tmp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(here, '..');
@@ -55,7 +55,7 @@ const LAUNCHER_GIT_CONFIG = [
   ['protocol.https.allow', 'always'],
 ];
 const envConfig = (env) => Array.from({ length: Number(env.GIT_CONFIG_COUNT ?? 0) }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]);
-const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'af-launch-')));
+const tmp = () => realpathSync(tempDir('af-launch-'));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: cleanGitEnv() }).trim();
 function cleanGitEnv(extra = {}) {
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...extra };

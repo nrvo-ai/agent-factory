@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { STATE_FILE } from '../scripts/lib/agent.mjs';
 import { writeSettings } from '../scripts/lib/settings.mjs';
 import { runMonitor } from '../scripts/inbox-monitor.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
+import { tempDir } from './tmp.mjs';
 
 const MIN = 60_000;
 
@@ -38,8 +38,8 @@ async function setup(role, handlers = {}, { env = { AGENT_FACTORY_LEAD: '1' }, e
     'cards.list': () => [],
     ...handlers,
   });
-  const cwd = mkdtempSync(join(tmpdir(), 'af-mon-'));
-  const dataDir = mkdtempSync(join(tmpdir(), 'af-mon-data-'));
+  const cwd = tempDir('af-mon-');
+  const dataDir = tempDir('af-mon-data-');
   if (role === 'orchestrator') writeSettings(join(cwd, STATE_FILE), { role, orchestrator_id: 'orc_1', key: 'fak_o' });
   if (role === 'lead') writeSettings(join(cwd, STATE_FILE), { role, lead_id: 'lead_1', key: 'fak_l' });
   writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: f.url, token: 'tok' }));

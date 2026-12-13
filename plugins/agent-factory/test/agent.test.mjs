@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { writeSettings } from '../scripts/lib/settings.mjs';
 import { STATE_FILE, readAgent, agentRef, loadCredentials } from '../scripts/lib/agent.mjs';
+import { tempDir } from './tmp.mjs';
 
-const tmp = () => mkdtempSync(join(tmpdir(), 'af-agent-'));
+const tmp = () => tempDir('af-agent-');
 
 test('readAgent reads an orchestrator and a lead', () => {
   const o = tmp();
