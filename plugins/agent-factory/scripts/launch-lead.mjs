@@ -11,7 +11,7 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -36,13 +36,41 @@ const PERSON_AUTH_VARS = [
   'SSH_AUTH_SOCK', 'SSH_ASKPASS', 'GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN',
   'GIT_CONFIG_PARAMETERS', 'GIT_CONFIG_COUNT', 'GIT_SSH', 'GIT_SSH_COMMAND',
 ];
-// The lead's whole session runs without them, and without the person's global or system git
-// config, so neither their credential helpers nor their url rewrites (e.g. https -> their SSH
-// key) apply. An empty GIT_ASKPASS stops git falling back to core.askPass or SSH_ASKPASS. This
-// runs inside the pane command, so the tmux server's global environment can't add them back.
-const LEAD_ENV = [
-  'env', ...PERSON_AUTH_VARS.flatMap((v) => ['-u', v]),
-  'GIT_ASKPASS=', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1',
+const GIT_LOCATION_VARS = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR'];
+// The `env …` prefix of the lead's pane command. The lead's whole session runs without the
+// person's credentials, without their global or system git config (so neither their credential
+// helpers nor their url rewrites, e.g. https -> their SSH key, apply), and with an empty gh
+// config folder (so a plain `gh` finds no login of theirs). An empty GIT_ASKPASS stops git
+// falling back to core.askPass or SSH_ASKPASS. CLAUDE_CONFIG_DIR is the launcher's own, so the
+// lead reads the config the clone's trust was written to. This runs inside the pane command, so
+// the tmux server's global environment can't override any of it.
+function leadEnv({ claudeConfigDir, ghConfigDir }) {
+  const unset = [...PERSON_AUTH_VARS, ...GIT_LOCATION_VARS, ...(claudeConfigDir ? [] : ['CLAUDE_CONFIG_DIR'])];
+  return [
+    'env', ...unset.flatMap((v) => ['-u', v]),
+    ...(claudeConfigDir ? [`CLAUDE_CONFIG_DIR=${claudeConfigDir}`] : []),
+    'GIT_ASKPASS=', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', `GH_CONFIG_DIR=${ghConfigDir}`,
+  ];
+}
+
+// `<dataDir>/gh-empty`, an empty folder (0700) for the lead's GH_CONFIG_DIR.
+function emptyGhConfigDir(dataDir) {
+  const dir = join(dataDir, 'gh-empty');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  return dir;
+}
+
+// Config for the launcher's own git, which runs unsandboxed in a clone whose .git the lead can
+// write: no hooks, no fsmonitor command, TLS verified, no proxy, and https as the only transport.
+// Environment config outranks the clone's own config.
+const LAUNCHER_GIT_CONFIG = [
+  ['core.hooksPath', '/dev/null'],
+  ['core.fsmonitor', 'false'],
+  ['http.sslVerify', 'true'],
+  ['http.proxy', ''],
+  ['protocol.allow', 'never'],
+  ['protocol.https.allow', 'always'],
 ];
 const TMUX_SESSION = /^af-[a-z0-9][a-z0-9-]{0,40}$/;
 const BOT_NAME = 'agent-factory[bot]';
@@ -75,11 +103,13 @@ function gitEnv(token) {
   env.GIT_CONFIG_GLOBAL = '/dev/null';
   env.GIT_CONFIG_NOSYSTEM = '1';
   env.GIT_TERMINAL_PROMPT = '0';
-  if (token) {
-    env.GIT_CONFIG_COUNT = '1';
-    env.GIT_CONFIG_KEY_0 = 'http.https://github.com/.extraHeader';
-    env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`;
-  }
+  const config = [...LAUNCHER_GIT_CONFIG];
+  if (token) config.push(['http.https://github.com/.extraHeader', `Authorization: Basic ${Buffer.from(`x-access-token:${token}`).toString('base64')}`]);
+  config.forEach(([key, value], i) => {
+    env[`GIT_CONFIG_KEY_${i}`] = key;
+    env[`GIT_CONFIG_VALUE_${i}`] = value;
+  });
+  env.GIT_CONFIG_COUNT = String(config.length);
   return env;
 }
 
@@ -108,17 +138,33 @@ async function configureClone(git, pluginRoot, dataDir) {
 // Only ever the clone's own path, which must be inside clones_dir. A file that doesn't parse
 // is left alone and counts as untrusted.
 // The file is `$CLAUDE_CONFIG_DIR/.claude.json` when that is set (claudeConfigDir), else
-// `<home>/.claude.json`; a symlinked file is updated at its target and stays a symlink.
+// `<home>/.claude.json`; a symlinked file (even a dangling one) is written at its target and
+// stays a symlink.
+// Follows a chain of symlinks to the final path, which may not exist yet.
+function linkTarget(file) {
+  let path = file;
+  for (let hops = 0; hops < 40; hops++) {
+    let st;
+    try {
+      st = lstatSync(path);
+    } catch {
+      return path;
+    }
+    if (!st.isSymbolicLink()) return path;
+    path = resolve(dirname(path), readlinkSync(path));
+  }
+  throw fail(`Too many symlinks at ${file}`);
+}
+
 export function ensureCloneTrust({ home, clone, clonesDir, grant, claudeConfigDir = process.env.CLAUDE_CONFIG_DIR }) {
   const root = resolve(clonesDir);
   const path = resolve(clone);
   if (!path.startsWith(root + sep)) throw fail(`Refusing to trust ${path}: not inside ${root}`);
-  let file = join(claudeConfigDir || home, '.claude.json');
+  const file = linkTarget(join(claudeConfigDir || home, '.claude.json'));
   let config = {};
   let mode = 0o600;
   if (existsSync(file)) {
     try {
-      file = realpathSync(file);
       config = JSON.parse(readFileSync(file, 'utf8'));
       mode = statSync(file).mode & 0o777;
     } catch {
@@ -330,7 +376,8 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     step = 'checking the clone is trusted';
     if (!ensureCloneTrust({ home, clone, clonesDir, grant: orc.trust_clones === true, claudeConfigDir })) throw trustNeeded(clone);
     step = 'starting tmux';
-    await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...LEAD_ENV, 'claude', '--permission-mode', 'auto', FIRST_PROMPT], {});
+    const env = leadEnv({ claudeConfigDir, ghConfigDir: emptyGhConfigDir(dataDir) });
+    await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--permission-mode', 'auto', FIRST_PROMPT], {});
   } catch (e) {
     const reason = e?.blockReason ?? `launch failed: ${step}`;
     try {
@@ -354,6 +401,7 @@ export async function relaunchLead({
   claudeConfigDir = process.env.CLAUDE_CONFIG_DIR, now = Date.now(),
 }) {
   if (!orchestratorDir || !isAbsolute(orchestratorDir)) throw fail('The orchestrator folder must be an absolute path');
+  if (!dataDir || !isAbsolute(dataDir)) throw fail('The plugin data folder must be an absolute path (CLAUDE_PLUGIN_DATA)');
   if (!worktree || !isAbsolute(worktree)) throw fail('The worktree must be an absolute path');
   const orc = readSettings(join(orchestratorDir, STATE_FILE))?.data;
   if (orc?.role !== 'orchestrator') throw fail(`No orchestrator in ${orchestratorDir}`);
@@ -398,7 +446,8 @@ export async function relaunchLead({
   if (recent.length >= 2) return { tmuxSession, relaunched: false, crashedTwice: true };
   const git = (args) => exec('git', ['-C', worktree, ...args], { env: gitEnv() });
   await configureClone(git, pluginRoot, dataDir);
-  await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...LEAD_ENV, 'claude', '--continue', '--permission-mode', 'auto'], {});
+  const env = leadEnv({ claudeConfigDir, ghConfigDir: emptyGhConfigDir(dataDir) });
+  await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--continue', '--permission-mode', 'auto'], {});
   return { tmuxSession, relaunched: true, crashedTwice: false };
 }
 
