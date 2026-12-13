@@ -35,7 +35,7 @@ The design is in [the spec](../../docs/superpowers/specs/2026-12-13-agent-factor
 - **A Factory account** and a **personal access token** from it (Factory's account screen, or the
   `tokens.create` op).
 - **The Factory GitHub App installed** on the repos the factory works on, and claimed by your
-  Factory team. The App needs **Organization permission Members: read**: Factory checks it when
+  Factory team. To register one, see [Set up a Factory GitHub App](#set-up-a-factory-github-app). The App needs **Organization permission Members: read**: Factory checks it when
   you claim an install on an organization account.
 - **Branch protection on every repo the factory works on (required).** On the default branch,
   turn on **Require a pull request before merging** with at least one required approval (in a
@@ -46,6 +46,22 @@ The design is in [the spec](../../docs/superpowers/specs/2026-12-13-agent-factor
   guarantee that no agent merges.
 
 Linux and macOS only. Windows is not supported.
+
+## Set up a Factory GitHub App
+
+Factory acts on GitHub as a GitHub App. To register one, for a dev Factory or your own, run
+`/agent-factory:create-github-app` in Claude Code. It asks for a webhook relay
+([smee.io](https://smee.io) for a dev Factory), the App's name and owner, and where the env file
+goes (default: your Factory checkout's `.env.factory`, which must be git-ignored). Then it serves
+a "Continue to GitHub" page on `127.0.0.1:8799`; you click it, and then **Create GitHub App** on
+GitHub. The App gets the permissions and events Factory needs, including Members: read.
+
+The script writes the App's private key (default `~/.factory/<slug>.pem`) and the `GITHUB_*`
+lines of the env file, both mode 0600, and prints only the App's id, slug and URL. It then checks
+the App's permissions and events against what Factory needs, and can create a public scratch repo
+with `main` protected for smoke tests. Install the App from Factory's Setup page afterwards.
+
+Only a person runs it. A lead that needs a test App or a smoke repo blocks its card and asks.
 
 ## Install
 
