@@ -159,10 +159,15 @@ a restart.
 
 ## Part 2: the full GitHub path
 
-This needs a dev GitHub App registered as in nrvo's `apps/factory/docs/factory.md`, including
-Organization permission Members: read, and a webhook relay (smee) to the API. It also needs a
-scratch repo the App is installed on, with branch protection on its default branch requiring one
-approving review.
+This needs a dev GitHub App, a webhook relay (smee) to the API, and a scratch repo the App is
+installed on, with branch protection on its default branch requiring one approving review.
+
+**Setup: run `/agent-factory:create-github-app`** (in a scratch `claude --plugin-dir
+plugins/agent-factory` session, as above). It registers the App with Factory's permissions and
+events (Members: read included), writes the key and the `GITHUB_*` lines into the Factory
+checkout's git-ignored `.env.factory`, verifies the App, and creates the public scratch repo with
+`main` protected. Then install the App on the scratch repo from Factory's Setup page (step 1).
+nrvo's `apps/factory/docs/factory.md` describes the same App by hand.
 
 1. Start the dev Factory with the App variables set, plus the worker
    (`npm run dev:worker -w @nrvo/factory-server`) and the web app. Sign in, claim the install on

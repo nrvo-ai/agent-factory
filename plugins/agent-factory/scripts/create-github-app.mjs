@@ -15,6 +15,8 @@
 //     Signs an App JWT with the key the env file names, calls GET /app, and prints a table of the
 //     App's permissions and events against the manifest. Exit 1 when any is missing.
 //
+// --api-url and --timeout-ms exist for the tests (a fake GitHub, a short wait).
+//
 // The env file option is --env, not --env-file: Node 26 reads any --env-file in a script's
 // arguments as its own and exits when that file doesn't exist yet.
 //
@@ -25,6 +27,7 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { parseArgs } from 'node:util';
 import { buildManifest, codeFrom, compareApp, envLines, exchange, fetchApp, mergeEnvFile, parseEnvFile, runServer } from './lib/app-manifest.mjs';
 import { writeAtomic } from './lib/settings.mjs';
@@ -91,10 +94,17 @@ function options(argv) {
   return { ...o, port, timeoutMs, envFile: resolve(o.env), keyFile: o['key-file'] && resolve(o['key-file']) };
 }
 
-async function readStdin() {
-  let text = '';
-  for await (const chunk of process.stdin) text += chunk;
-  return text;
+// The first line of stdin. A person in a terminal pastes and presses Enter; nothing is echoed
+// back by this script.
+async function readLine() {
+  if (process.stdin.isTTY) process.stderr.write('Paste the code, or the callback URL the browser landed on, then press Enter: ');
+  const rl = createInterface({ input: process.stdin, terminal: false });
+  try {
+    for await (const line of rl) return line;
+    return '';
+  } finally {
+    rl.close();
+  }
 }
 
 async function codeFromServer(o) {
@@ -152,7 +162,7 @@ async function verify(o) {
 async function main(argv) {
   const o = options(argv);
   if (o.verify) return verify(o);
-  const code = o.code ? codeFrom((await readStdin()).split('\n')[0]) : await codeFromServer(o);
+  const code = o.code ? codeFrom(await readLine()) : await codeFromServer(o);
   const app = await exchange(code, { apiUrl: o['api-url'] });
   const keyFile = writeFiles(app, o);
   process.stderr.write(`Wrote the private key to ${keyFile} and the GITHUB_* lines to ${o.envFile} (both 0600).\n`);

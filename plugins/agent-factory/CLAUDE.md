@@ -6,7 +6,8 @@ and its "Changes during the build" section.
 
 ## Layout
 
-- `skills/` holds the four skills the model runs: `orchestrate`, `lead`, `status` and `stop`.
+- `skills/` holds the skills the model runs: `orchestrate`, `lead`, `status`, `stop` and the
+  person-run `create-github-app`.
   `agents/` holds the generic `plan-reviewer` and `code-reviewer`.
 - `scripts/` holds the code that runs outside the model:
   - the `factory-inbox` monitor (`inbox-monitor.mjs`)
@@ -15,8 +16,9 @@ and its "Changes during the build" section.
   - the hooks: `write-credentials.mjs` (SessionStart), `check-follow-ups.mjs` (PreToolUse) and
     `lead-stop-gate.mjs` (Stop)
   - `git-credential-factory` and `gh-factory`
-  - `scripts/lib/` holds what they share: settings, rpc, token, lead settings, the leads index
-    and the gh guard.
+  - `create-github-app.mjs`, the GitHub App manifest flow (person-run)
+  - `scripts/lib/` holds what they share: settings, rpc, token, lead settings, the leads index,
+    the gh guard and the App manifest.
 - `references/` holds text the skills point at: the repo file and the feature report format.
 - `evals/` holds trigger and behaviour evals for `claude plugin eval`.
 - `test/` holds `node --test` tests. `test/fake-factory.mjs` is a fake Factory HTTP server.
