@@ -1,0 +1,25 @@
+#!/usr/bin/env node
+// `gh-factory <dataDir> -- <gh args...>`: runs gh as the lead's GitHub token (factory[bot]).
+// The token reaches gh only through its environment, never argv.
+
+import { spawn } from 'node:child_process';
+import { leadToken } from './lib/token.mjs';
+
+const [dataDir, sep, ...args] = process.argv.slice(2);
+if (!dataDir || sep !== '--') {
+  console.error('usage: gh-factory <dataDir> -- <gh args...>');
+  process.exit(2);
+}
+let token;
+try {
+  ({ token } = await leadToken({ worktree: process.cwd(), dataDir }));
+} catch (e) {
+  console.error(`gh-factory: cannot get a GitHub token (${e?.code ?? 'error'})`);
+  process.exit(1);
+}
+const child = spawn('gh', args, { stdio: 'inherit', env: { ...process.env, GH_TOKEN: token } });
+child.on('error', () => {
+  console.error('gh-factory: cannot run gh');
+  process.exit(127);
+});
+child.on('exit', (code, signal) => process.exit(code ?? (signal ? 128 : 1)));
