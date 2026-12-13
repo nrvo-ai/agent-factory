@@ -523,7 +523,7 @@ the way and the lead gone after the merge.
 | ~07:50 | The person approves it on Held, and makes their org membership public |
 | 07:50:16 | Orchestrator claims it and starts the lead; draft PR #2 by `app/nrvo-factory` |
 | ~07:55 | Card → In review. Commits authored by the wrong account (finding 2) |
-| 08:0x | Fix pushed (17b92fa) |
+| 08:03:40 | Fix pushed (17b92fa) |
 | 08:09:52 | Issue #3 "Add a short Support section to the README", `@agent build this` |
 | 08:10:04 | Lead started (12 s, no hold); draft PR #4, label at 08:10:29 |
 | 08:14:03 | kwcantrell: "make it one sentence" |
