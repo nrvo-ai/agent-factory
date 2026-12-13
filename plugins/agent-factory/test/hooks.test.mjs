@@ -1,11 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { readSettings } from '../scripts/lib/settings.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
+import { tempDir } from './tmp.mjs';
 
 const followUps = new URL('../scripts/check-follow-ups.mjs', import.meta.url).pathname;
 const stopGate = new URL('../scripts/lead-stop-gate.mjs', import.meta.url).pathname;
@@ -17,7 +18,7 @@ function hook(script, input, env = LEAD_ENV) {
 }
 
 function repoWith(repoFile) {
-  const dir = mkdtempSync(join(tmpdir(), 'af-hook-'));
+  const dir = tempDir('af-hook-');
   if (repoFile !== undefined) {
     mkdirSync(join(dir, '.claude'));
     writeFileSync(join(dir, '.claude/agent-factory.md'), repoFile);
@@ -53,13 +54,13 @@ const git = (cwd, ...args) =>
   execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 
 function leadRepo(front) {
-  const origin = mkdtempSync(join(tmpdir(), 'af-origin-'));
+  const origin = tempDir('af-origin-');
   git(origin, 'init', '-q', '-b', 'main');
   for (const [k, v] of [['user.email', 'a@b.c'], ['user.name', 'a'], ['commit.gpgsign', 'false']]) {
     git(origin, 'config', k, v);
   }
   git(origin, 'commit', '-q', '--allow-empty', '-m', 'base');
-  const dir = mkdtempSync(join(tmpdir(), 'af-lead-'));
+  const dir = tempDir('af-lead-');
   execFileSync('git', ['clone', '-q', origin, dir]);
   for (const [k, v] of [['user.email', 'a@b.c'], ['user.name', 'a'], ['commit.gpgsign', 'false']]) {
     git(dir, 'config', k, v);
@@ -129,7 +130,7 @@ test('stop gate resets gate_blocks in the same write that sets status blocked', 
 
 // A fake tmux on PATH that logs its argv and names `session` as the pane's session.
 function fakeTmuxPath(session) {
-  const bin = mkdtempSync(join(tmpdir(), 'af-bin-'));
+  const bin = tempDir('af-bin-');
   const log = join(bin, 'log');
   writeFileSync(
     join(bin, 'tmux'),
@@ -223,7 +224,7 @@ test('stop gate moves the card to blocked when it lets a lead stop with unreview
   const moves = [];
   const f = await startFakeFactory({ 'cards.move': (input) => (moves.push(input), { id: input.cardId, lane: 'blocked' }) });
   try {
-    const dataDir = mkdtempSync(join(tmpdir(), 'af-data-'));
+    const dataDir = tempDir('af-data-');
     writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: f.url, token: 'pat' }));
     const dir = leadRepo('status: building\ncard_id: card_1\ngate_blocks: 2\n');
     commit(dir);
@@ -244,7 +245,7 @@ test('stop gate moves the card to blocked when it lets a lead stop with unreview
 });
 
 test('stop gate still lets the lead stop when Factory is unreachable', async () => {
-  const dataDir = mkdtempSync(join(tmpdir(), 'af-data-'));
+  const dataDir = tempDir('af-data-');
   // Nothing listens there.
   writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: 'http://127.0.0.1:9', token: 'pat' }));
   const dir = leadRepo('status: building\ncard_id: card_1\ngate_blocks: 2\n');

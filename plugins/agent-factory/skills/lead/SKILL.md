@@ -249,7 +249,7 @@ Then set `end_reviewed` to `git rev-parse HEAD`. A commit after that needs a new
 
 Monitor events arrive as `Monitor event: <line> · Factory inbox`. Read `STATE` first.
 
-- `factory: <kind> on <repo>#<n> (card <cardId>, message <id>). Read it with inbox_wait, then inbox_ack.`
+- `factory: <kind> on <repo>#<n> (card <cardId>, message <id>). Read it, then acknowledge it.`
   Call `inbox_wait { agent: ME }` with no `waitSec`, handle each message returned (below), then
   `inbox_ack { agent: ME, messageId, replyUrl }` with the URL of your reply on GitHub when you
   posted one. A message you don't ack comes back.

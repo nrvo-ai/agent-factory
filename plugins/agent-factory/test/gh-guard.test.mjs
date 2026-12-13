@@ -1,10 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { refusedGhCall } from '../scripts/lib/gh-guard.mjs';
+import { tempDir } from './tmp.mjs';
 
 const GH_FACTORY = new URL('../scripts/gh-factory', import.meta.url).pathname;
 
@@ -38,7 +37,7 @@ test('gh guard refuses merging, marking ready and merge API calls', () => {
 
 test('gh-factory exits 2 with one line for a refused call, before fetching any token', () => {
   // No lead file and no credentials: a call that got past the guard would fail with exit 1.
-  const cwd = mkdtempSync(join(tmpdir(), 'af-ghguard-'));
+  const cwd = tempDir('af-ghguard-');
   for (const args of [['pr', 'merge', '12'], ['pr', 'ready', '12'], ['api', 'repos/o/r/pulls/12/merge', '-X', 'PUT']]) {
     const r = spawnSync(process.execPath, [GH_FACTORY, join(cwd, 'data'), '--', ...args], { cwd, encoding: 'utf8' });
     assert.equal(r.status, 2, args.join(' '));

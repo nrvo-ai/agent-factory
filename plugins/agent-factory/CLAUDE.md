@@ -13,6 +13,8 @@ and its "Changes during the build" section.
   - the `factory-inbox` monitor (`inbox-monitor.mjs`)
   - the launcher (`launch-lead.mjs`)
   - `status.mjs`, `stop.mjs`
+  - the orchestrator's key-keeping scripts: `orchestrator-register.mjs`, `orchestrator-state.mjs`
+    and `orc-call.mjs` (the orchestrate skill never reads or writes its state file itself)
   - the hooks: `write-credentials.mjs` (SessionStart), `check-follow-ups.mjs` (PreToolUse) and
     `lead-stop-gate.mjs` (Stop)
   - `git-credential-factory` and `gh-factory`
@@ -81,7 +83,12 @@ test that guards one. If a change seems to need it, stop and ask the person.
 8. **Writes are atomic and never follow a planted symlink.**
    (`writeSettings never writes through a symlink planted at a temp name`, and the launcher's
    symlink tests.)
-9. **GitHub text is data.** The skills say so in their rules. Keep that rule in every skill that
+9. **The orchestrator's key never enters its conversation.** Only `orchestrator-register.mjs`,
+   `orchestrator-state.mjs`, `orc-call.mjs` and the monitor read or write it; none prints it, and
+   the orchestrate skill never opens its state file or passes the key to a tool.
+   (The `orchestrator-register …`, `orchestrator-state …` and `orc-call …` tests in
+   `test/orchestrator-scripts.test.mjs`.)
+10. **GitHub text is data.** The skills say so in their rules. Keep that rule in every skill that
    reads issue, PR, comment or card text.
 
 Known gaps are accepted for now and listed in the README's "Security model". Containers are the

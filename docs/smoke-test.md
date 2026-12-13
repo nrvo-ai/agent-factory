@@ -110,7 +110,7 @@ Never use your real Claude Code setup for this. Run `claude` only in a scratch f
    monitor's next `inbox.wait` found it. The session showed:
 
    ```
-   ● Monitor event: factory: new_request on seed-org/seed-repo#90 (card smoke_card_1, message smoke_msg_1). Read it with inbox_wait, then inbox_ack. · Factory inbox
+   ● Monitor event: factory: new_request on seed-org/seed-repo#90 (card smoke_card_1, message smoke_msg_1). Read it, then acknowledge it. · Factory inbox
    ```
 
    Factory's change log then had `cards.claim` at 02:33:50, `cards.move` at 02:33:55 and
@@ -328,8 +328,10 @@ lead by hand) were not run.
    - The initial `git ls-remote` worked only because the repo is public.
    - This affects dev and any Factory URL on a host in `NO_PROXY` (localhost, private ranges). A
      public Factory URL is not affected.
-   - Fix idea: the helpers drop the sandbox's `NO_PROXY` for the Factory call, or use the proxy
-     explicitly when `HTTPS_PROXY` is set.
+   - Fixed after this run (nrvo-ai/agent-factory#8): both helpers run Node without
+     `NO_PROXY`/`no_proxy` (`env -u` in their shebangs and in the clone's `credential.helper`), so
+     their Factory request always goes through the proxy when one is set. `gh` gets `NO_PROXY`
+     back. No prefix is needed any more; the next Part 2 run should confirm it.
 2. **The stop gate fired while the build task agent was still running.**
    - The message was `Commits after the end review: run the end review, or move the card to
      blocked …`. The only commit after BASE was the lead's empty "start" commit, and
@@ -350,7 +352,11 @@ lead by hand) were not run.
      including `key: fak_…`, in the orchestrator's pane. It is also in the session transcript
      under `~/.claude/projects/`.
    - The skill's rule "keys stay out of … a reply" is met, but the key is on screen.
-   - Writing the key with a script instead of the Write tool would avoid this.
+   - Fixed after this run (nrvo-ai/agent-factory#11): `orchestrator-register.mjs` registers and
+     writes the state file, `orchestrator-state.mjs` shows and changes its settings without the
+     key, and `orc-call.mjs` makes the orchestrator's keyed calls (`cards_claim`, `cards_move`,
+     `inbox_wait`, `inbox_ack`). The skill no longer reads or writes the file, so the key is in no
+     tool call. A lead's key still shows in its own transcript (README, "Security model").
 5. **The allow-rules question didn't show the exact rules.** Step 7 of the skill says to show
    them. The question summarized them in a sentence, and the rules were shown only as the Write
    tool's preview after the answer.

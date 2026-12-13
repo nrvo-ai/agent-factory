@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { STATE_FILE } from '../scripts/lib/agent.mjs';
 import { writeSettings } from '../scripts/lib/settings.mjs';
 import { runMonitor } from '../scripts/inbox-monitor.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
+import { tempDir } from './tmp.mjs';
 
 const MIN = 60_000;
 
@@ -27,7 +27,7 @@ function msg(id, extra = {}) {
 }
 
 const lineFor = (m) =>
-  `factory: ${m.kind} on ${m.repoFullName}#${m.number} (card ${m.cardId}, message ${m.id}). Read it with inbox_wait, then inbox_ack.`;
+  `factory: ${m.kind} on ${m.repoFullName}#${m.number} (card ${m.cardId}, message ${m.id}). Read it, then acknowledge it.`;
 
 // A session folder with a state file, a data folder with credentials, a fake clock and a
 // recording sleep that advances the clock instead of waiting.
@@ -38,8 +38,8 @@ async function setup(role, handlers = {}, { env = { AGENT_FACTORY_LEAD: '1' }, e
     'cards.list': () => [],
     ...handlers,
   });
-  const cwd = mkdtempSync(join(tmpdir(), 'af-mon-'));
-  const dataDir = mkdtempSync(join(tmpdir(), 'af-mon-data-'));
+  const cwd = tempDir('af-mon-');
+  const dataDir = tempDir('af-mon-data-');
   if (role === 'orchestrator') writeSettings(join(cwd, STATE_FILE), { role, orchestrator_id: 'orc_1', key: 'fak_o' });
   if (role === 'lead') writeSettings(join(cwd, STATE_FILE), { role, lead_id: 'lead_1', key: 'fak_l' });
   writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: f.url, token: 'tok' }));
@@ -201,8 +201,8 @@ test('prints one line per message in the exact format', async () => {
   try {
     assert.equal(await env.run(), 'aborted');
     assert.deepEqual(env.lines, [
-      'factory: comment on acme/web#42 (card card_1, message msg_1). Read it with inbox_wait, then inbox_ack.',
-      'factory: review on acme/api#7 (card card_9, message msg_2). Read it with inbox_wait, then inbox_ack.',
+      'factory: comment on acme/web#42 (card card_1, message msg_1). Read it, then acknowledge it.',
+      'factory: review on acme/api#7 (card card_9, message msg_2). Read it, then acknowledge it.',
     ]);
     assert.deepEqual(waits(env.f)[0].input, { agent: { leadId: 'lead_1', key: 'fak_l' }, waitSec: 55 });
     assert.equal(waits(env.f)[0].auth, 'Bearer tok');

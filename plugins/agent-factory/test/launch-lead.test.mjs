@@ -1,8 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, spawn } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -11,6 +10,7 @@ import { readSettings, writeSettings } from '../scripts/lib/settings.mjs';
 import { leadSettings } from '../scripts/lib/lead-settings.mjs';
 import { ensureCloneTrust, launchLead, relaunchLead } from '../scripts/launch-lead.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
+import { tempDir } from './tmp.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = join(here, '..');
@@ -55,7 +55,7 @@ const LAUNCHER_GIT_CONFIG = [
   ['protocol.https.allow', 'always'],
 ];
 const envConfig = (env) => Array.from({ length: Number(env.GIT_CONFIG_COUNT ?? 0) }, (_, i) => [env[`GIT_CONFIG_KEY_${i}`], env[`GIT_CONFIG_VALUE_${i}`]]);
-const tmp = () => realpathSync(mkdtempSync(join(tmpdir(), 'af-launch-')));
+const tmp = () => realpathSync(tempDir('af-launch-'));
 const git = (cwd, ...args) => execFileSync('git', args, { cwd, encoding: 'utf8', env: cleanGitEnv() }).trim();
 function cleanGitEnv(extra = {}) {
   const env = { ...process.env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', ...extra };
@@ -216,7 +216,7 @@ test('creates the cache, the lead clone, lead file, settings and exclude, and st
       .split('\n');
     assert.equal(helpers.length, 2);
     assert.equal(helpers[0], '');
-    assert.equal(helpers[1], `!node --use-env-proxy '${HELPER}' '${s.dataDir}'`);
+    assert.equal(helpers[1], `!env -u NO_PROXY -u no_proxy node --use-env-proxy '${HELPER}' '${s.dataDir}'`);
     assert.equal(git(s.clone, 'config', '--local', 'user.name'), 'agent-factory[bot]');
     assert.equal(git(s.clone, 'config', '--local', 'user.email'), 'agent-factory@users.noreply.github.com');
     // Pushing needs no -u (which would write .git/config from the sandbox): the branch already
@@ -542,7 +542,9 @@ test('relaunch continues the conversation with the resume prompt, and refuses af
 
     // Second crash within the hour: nothing starts, and the attempt is not recorded.
     const second = await l.relaunch(t0 + 30 * 60_000);
-    assert.deepEqual(second, { tmuxSession: 'af-x', relaunched: false, crashedTwice: true, leadState: 'active' });
+    // The card's id and lane come with it, so the orchestrator can block the card without reading
+    // the lead's file (which holds the lead's key).
+    assert.deepEqual(second, { tmuxSession: 'af-x', relaunched: false, crashedTwice: true, leadState: 'active', cardId: 'card_1', lane: 'building' });
     assert.equal(l.starts().length, 1);
     assert.deepEqual(readSettings(join(l.worktree, STATE_FILE)).data.relaunches, ['2026-12-13T10:00:00.000Z']);
     // The rest of the lead file is kept.
@@ -550,7 +552,11 @@ test('relaunch continues the conversation with the resume prompt, and refuses af
 
     // A crash, then a recovery: once the hour since the last real relaunch is over, the lead
     // starts again, even though the orchestrator asked every 30 minutes in between.
-    assert.equal((await l.relaunch(t0 + 59 * 60_000)).crashedTwice, true);
+    // The card id is Factory's, not the lead file's.
+    l.state.card = { ...l.state.card, id: 'card_from_factory' };
+    const third = await l.relaunch(t0 + 59 * 60_000);
+    assert.equal(third.crashedTwice, true);
+    assert.equal(third.cardId, 'card_from_factory');
     const later = await l.relaunch(t0 + 61 * 60_000);
     assert.equal(later.relaunched, true);
     assert.equal(l.starts().length, 2);
@@ -752,7 +758,7 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
     const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
       .replace(/\n$/, '')
       .split('\n');
-    assert.deepEqual(helpers, ['', `!node --use-env-proxy '${join(newRoot, 'scripts', 'git-credential-factory')}' '${newData}'`]);
+    assert.deepEqual(helpers, ['', `!env -u NO_PROXY -u no_proxy node --use-env-proxy '${join(newRoot, 'scripts', 'git-credential-factory')}' '${newData}'`]);
     // Relaunch edits a copy of the config file: it never runs git in the lead's clone.
     const relaunchGit = s.calls.slice(s.calls.findIndex((c) => c.cmd === 'tmux' && c.args[0] === 'new-session') + 1).filter((c) => c.cmd === 'git');
     assert.ok(relaunchGit.length > 0);

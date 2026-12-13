@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { STATE_FILE } from '../scripts/lib/agent.mjs';
 import { writeSettings } from '../scripts/lib/settings.mjs';
 import { reconcileNeeded } from '../scripts/lib/reconcile-check.mjs';
 import { startFakeFactory } from './fake-factory.mjs';
+import { tempDir } from './tmp.mjs';
 
 const NOW = Date.parse('2026-12-13T12:00:00Z');
 const MIN = 60_000;
@@ -16,7 +16,7 @@ const ago = (ms) => new Date(NOW - ms).toISOString();
 // Factory answering cards.get from `cards` and cards.list from `lists`, and a fake tmux where
 // `alive` sessions exist.
 async function setup({ leads = [], cards = {}, lists = {}, alive = [], orc = {} } = {}) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'af-rc-')));
+  const root = realpathSync(tempDir('af-rc-'));
   const orchestratorDir = join(root, 'orc');
   const orcData = { role: 'orchestrator', orchestrator_id: 'orc_1', key: 'fak_o', team_id: 'team_1', max_leads: 2, clones_dir: join(root, 'clones'), ...orc };
   writeSettings(join(orchestratorDir, STATE_FILE), orcData);

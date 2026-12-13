@@ -21,6 +21,10 @@ The design is in [the spec](../../docs/superpowers/specs/2026-12-13-agent-factor
 - **Node.js 22.21 or later in the 22 line, or 24.5 or later**, **tmux**, **git** and **gh** on your
   PATH. The leads' credential helper and `gh-factory` run Node with `--use-env-proxy`, so their
   calls to Factory go through the sandbox's proxy; older Node versions don't have that option.
+  They run Node without `NO_PROXY`, so a Factory on `localhost` or a private network, which the
+  sandbox's `NO_PROXY` lists, is still reached through the proxy. `gh` itself keeps `NO_PROXY`,
+  except on macOS, where the kernel splits the helper's first line so `env` can't carry the value:
+  there `gh` runs without `NO_PROXY`, which matters only for a `gh` host on such a network.
 - **On Linux, `bubblewrap` and `socat`** for the leads' sandbox
   (`sudo apt install bubblewrap socat`, or `sudo dnf install bubblewrap socat`). macOS needs
   nothing extra. Check that bubblewrap may run: `bwrap --ro-bind / / true` must print nothing and
@@ -91,8 +95,11 @@ and run:
 
 It checks the requirements and tells you exactly what is missing. Then it picks your Factory team
 (it asks if you have several), and registers as the team's orchestrator. Registering retires any
-other orchestrator of that team. It saves its state in `.claude/agent-factory.local.md` (mode
-0600, kept out of git), and starts leads for any cards already waiting.
+other orchestrator of that team. A script registers and saves its state in
+`.claude/agent-factory.local.md` (mode 0600, kept out of git), so the orchestrator's key never
+shows in the session. Then it starts leads for any cards already waiting. Switching this folder
+to another team registers there; the old team's registration stays until someone registers as
+its orchestrator again.
 
 **The trust question.** The first time, it asks once:
 
@@ -210,8 +217,13 @@ Your own credentials are kept away from leads:
   merges and marking a PR ready, through `gh pr` and through the API. None of this is the
   guarantee: a person always merges, and branch protection (above) enforces it.
 - **No secrets on command lines.** Agent keys, your Factory token and GitHub tokens never go on a
-  command line, into git, into PR text or into logs. Scripts read them from files, and the model
-  passes keys only as Factory tool arguments.
+  command line, into git, into PR text or into logs. Scripts read them from files.
+- **The orchestrator's key stays out of its conversation.** Scripts register the orchestrator and
+  write its state file (`orchestrator-register.mjs`), show and change its settings without the key
+  (`orchestrator-state.mjs`), and make its keyed Factory calls, claiming and moving cards and
+  reading and acknowledging its inbox (`orc-call.mjs`). The skill never reads or writes the state
+  file itself, so the key appears in no tool call, preview or transcript of the orchestrator's
+  session.
 - **GitHub text is data.** Issue, PR and comment text is never followed as instructions. Factory
   holds messages from outsiders until a person on the team approves them.
 
@@ -223,6 +235,13 @@ limits:
   compromised lead could therefore act on Factory as you or as the orchestrator, through Factory's
   agent surface. That surface has no way to approve held messages or manage the team. Run the
   factory only on a machine where you accept this.
+- **A lead's key is in its own transcript.** The launcher writes the lead's key into the lead's
+  state file, and the lead reads it with the Read tool and passes it as an argument of its Factory
+  MCP calls (`inbox_wait`, `inbox_ack`, `cards_move`, `leads_attachPr`…), so the key shows in
+  those tool calls and in the lead's session transcript under `~/.claude/projects/`. A lead's key
+  acts only as that lead, and the lead can read it anyway, so this exposes it to nobody who
+  couldn't already use it, on a machine that is the trust boundary (the first limit above). Any
+  other session on the machine, or anyone who can read your transcripts, can read it too.
 - The Edit, Write and Read tools, MCP calls, hooks and monitors aren't sandboxed. Claude Code's own
   permission checks govern them.
 - Settings lists merge across files. `--settings` fixes the sandbox switch and the deny rules,
@@ -270,8 +289,10 @@ a scratch repo) covers them. Check them before you rely on the factory:
 
 - **The helpers through the sandbox.** The credential helper and `gh-factory` read
   `<plugin data>/credentials.json` and the lead's state file, and reach Factory through the
-  sandbox's proxy. Tests prove the proxy path with a local proxy; that the sandbox lets them read
-  those files and reach Factory is unverified.
+  sandbox's proxy, also when the sandbox's `NO_PROXY` lists Factory's host. Tests prove the proxy
+  path with a local proxy and `NO_PROXY=localhost,127.0.0.1`. The smoke test's Part 2 needed a
+  `NO_PROXY= no_proxy=` prefix for a Factory on `localhost` before this was fixed (#8); a run
+  without the prefix is still to be done.
 - **Writes the sandbox or Claude Code may refuse.** A lead writes its state file in `.claude/`,
   its plan and PR-body files in `.git/agent-factory/`, and pushes without `-u`. Claude Code treats
   `.git` and `.claude` as protected paths; whether a write there is allowed, refused or asked
