@@ -146,16 +146,59 @@ test('gh-factory passes GH_TOKEN in the environment, not argv', async () => {
     const bin = join(root, 'bin');
     mkdirSync(bin);
     const fake = join(bin, 'gh');
-    writeFileSync(fake, '#!/bin/sh\necho "TOKEN=$GH_TOKEN"\necho "ARGS=$*"\nexit 3\n');
+    writeFileSync(fake, '#!/bin/sh\necho "TOKEN=$GH_TOKEN"\nfor a in "$@"; do echo "ARG:$a"; done\nexit 3\n');
     chmodSync(fake, 0o755);
-    const r = await run([GH, dataDir, '--', 'pr', 'list'], {
+    const r = await run([GH, dataDir, '--', 'pr', 'list', 'a b', '--', '--title=x y'], {
       cwd: worktree,
       env: { ...process.env, PATH: `${bin}:${process.env.PATH}` },
     });
     assert.equal(r.status, 3);
     assert.match(r.stdout, /^TOKEN=ghs_1$/m);
-    assert.match(r.stdout, /^ARGS=pr list$/m);
-    assert.doesNotMatch(r.stdout, /ARGS=.*ghs_/);
+    assert.deepEqual(r.stdout.split('\n').filter((l) => l.startsWith('ARG:')), ['ARG:pr', 'ARG:list', 'ARG:a b', 'ARG:--', 'ARG:--title=x y']);
+    assert.doesNotMatch(r.stdout, /ARG:.*ghs_/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('the credential helper refuses http and look-alike hosts', async () => {
+  const state = { expires: Date.now() + 3600_000 };
+  const f = await startFakeFactory({ 'github.token': tokenHandler(state) });
+  try {
+    const { worktree, dataDir } = setup(f.url);
+    for (const input of ['protocol=http\nhost=github.com\n\n', 'protocol=https\nhost=github.com.evil.com\n\n', 'host=github.com\n\n']) {
+      const r = await runHelper(worktree, dataDir, 'get', input);
+      assert.equal(r.status, 0);
+      assert.equal(r.stdout, '');
+    }
+    assert.equal(state.n, undefined);
+  } finally {
+    await f.close();
+  }
+});
+
+test('the credential helper prints nothing in a repo with no lead file', async () => {
+  const f = await startFakeFactory({ 'github.token': tokenHandler({ expires: Date.now() + 3600_000 }) });
+  try {
+    const { repo, dataDir } = setup(f.url);
+    const r = await runHelper(repo, dataDir, 'get', 'protocol=https\nhost=github.com\n\n');
+    assert.equal(r.status, 0);
+    assert.equal(r.stdout, '');
+    assert.equal(r.stderr, '');
+  } finally {
+    await f.close();
+  }
+});
+
+test('a corrupt cache file is replaced by a fresh token', async () => {
+  const state = { expires: Date.now() + 3600_000 };
+  const f = await startFakeFactory({ 'github.token': tokenHandler(state) });
+  try {
+    const { worktree, dataDir } = setup(f.url);
+    const cache = join(git(worktree, 'rev-parse', '--absolute-git-dir'), 'agent-factory-token');
+    writeFileSync(cache, '{not json');
+    assert.equal((await leadToken({ worktree, dataDir })).token, 'ghs_1');
+    assert.equal(JSON.parse(readFileSync(cache, 'utf8')).token, 'ghs_1');
   } finally {
     await f.close();
   }

@@ -1,7 +1,8 @@
 // The lead's repo-scoped GitHub token: fetched from Factory, cached per worktree.
 
 import { execFileSync } from 'node:child_process';
-import { chmodSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { agentRef, loadCredentials, readAgent } from './agent.mjs';
 import { FactoryError, rpc } from './rpc.mjs';
@@ -25,10 +26,18 @@ function readCache(file, now) {
 
 // Atomic: written 0600 to a sibling file, then renamed over the cache.
 function writeCache(file, value) {
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value), { mode: 0o600 });
-  chmodSync(tmp, 0o600);
-  renameSync(tmp, file);
+  const tmp = `${file}.${randomBytes(6).toString('hex')}.tmp`;
+  try {
+    writeFileSync(tmp, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
+    renameSync(tmp, file);
+  } catch (e) {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      // Nothing to clean up.
+    }
+    throw e;
+  }
 }
 
 // { token, expiresAt, repoFullName }. Throws a FactoryError, e.g. not_found for a parked or
