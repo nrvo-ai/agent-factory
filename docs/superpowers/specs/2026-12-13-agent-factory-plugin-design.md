@@ -289,7 +289,8 @@ Bash. It takes no keys as arguments:
    `git clone --shared` from the cache (objects borrowed by path, no hardlinks to the cache's
    files), on `feat/<feature>` from the default branch; for an adopted PR, on that PR's head
    branch. The clone's config names only the plugin's `git-credential-factory` (after an empty
-   `credential.helper` reset), and commits as `agent-factory[bot]`. After this step the launcher
+   `credential.helper` reset), and commits as the App's bot account (see "Changes during the
+   build"). After this step the launcher
    never runs git in the lead's clone again: the lead may change anything in it.
 5. Writes the lead's `.local.md` and settings (below), adds the clone's path to the
    orchestrator's index `.claude/agent-factory/leads.json`, and makes sure Claude Code trusts the
@@ -472,7 +473,7 @@ updated for the lead layout (R16); the rest is recorded here.
 - **R6, R7:** the monitor pauses 15 s after a reply that still holds unacked messages (otherwise
   it would spin), and its warning line carries Factory's error code, not an HTTP status.
 - **R10:** the lead's session runs with `GIT_CONFIG_GLOBAL=/dev/null` and `GIT_CONFIG_NOSYSTEM=1`,
-  and commits as `agent-factory[bot]`, so the person's git identity, helpers and url rewrites
+  and commits as the App's bot account, so the person's git identity, helpers and url rewrites
   never reach a lead.
 - **R11:** a launch that fails after `leads.register` moves the card to blocked
   (`launch failed: <step>`) with the lead's key.
@@ -553,6 +554,13 @@ updated for the lead layout (R16); the rest is recorded here.
     ends `Read it, then acknowledge it.`, naming no tool.
   - Still accepted (R15): a lead's key appears in its own tool calls and transcript, because the
     lead reads it and passes it as an MCP tool argument. The machine is the trust boundary.
+- **Commit author (production test run).** A lead commits as the Factory's GitHub App's bot
+  account: `<slug>[bot] <<id>+<slug>[bot]@users.noreply.github.com>`. The launcher reads the slug
+  from Factory's `/api/capabilities` and the account's id from GitHub's `GET /users/<slug>[bot]`
+  (asked with the lead's installation token), before it clones. If either fails, the launch fails
+  and blocks the card (`launch failed: finding the App's bot account`). It never falls back to a
+  fixed name. The fixed `agent-factory[bot] <agent-factory@users.noreply.github.com>` used before
+  linked every lead's commits to the unrelated GitHub account `agent-factory`.
 
 ## Plugin layout (proposal; the builder may refine)
 

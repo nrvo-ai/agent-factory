@@ -87,8 +87,8 @@ const LAUNCHER_GIT_CONFIG = [
   ['protocol.https.allow', 'always'],
 ];
 const TMUX_SESSION = /^af-[a-z0-9][a-z0-9-]{0,40}$/;
-const BOT_NAME = 'agent-factory[bot]';
-const BOT_EMAIL = 'agent-factory@users.noreply.github.com';
+const APP_SLUG = /^[a-z0-9][a-z0-9-]{0,99}$/;
+const GITHUB_API = 'https://api.github.com';
 const EXCLUDES = ['.claude/*.local.md', '.claude/settings.local.json'];
 
 const execFileP = promisify(execFile);
@@ -329,7 +329,40 @@ function parseLsRemote(stdout) {
   return { head, refs };
 }
 
-export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot, dataDir, exec = defaultExec, rpcImpl = rpc, home = homedir(), claudeConfigDir = process.env.CLAUDE_CONFIG_DIR }) {
+// The commit author for a lead: the GitHub App's bot account, so GitHub shows its commits as the
+// App's. The slug comes from Factory's /api/capabilities; the account's id, which GitHub's noreply
+// address needs, from GitHub's GET /users/<slug>[bot], asked with the lead's installation token.
+// Never a fixed name: a noreply address names a real account, and it must be the App's.
+export async function appBotIdentity({ factoryUrl, token, githubApiUrl = GITHUB_API, fetchImpl = fetch }) {
+  const getJson = async (url, headers = {}) => {
+    let res;
+    try {
+      res = await fetchImpl(url, { headers: { accept: 'application/json', ...headers }, signal: AbortSignal.timeout(30_000) });
+    } catch {
+      throw fail(`Cannot reach ${new URL(url).host}`);
+    }
+    if (!res.ok) throw fail(`${new URL(url).host} answered HTTP ${res.status} for ${new URL(url).pathname}`);
+    try {
+      return await res.json();
+    } catch {
+      throw fail(`${new URL(url).host} sent a non-JSON reply`);
+    }
+  };
+  const caps = await getJson(`${factoryUrl}/api/capabilities`);
+  const slug = caps?.data?.appSlug;
+  if (typeof slug !== 'string' || !APP_SLUG.test(slug)) throw fail('Factory names no GitHub App (appSlug in /api/capabilities)');
+  const login = `${slug}[bot]`;
+  const user = await getJson(`${githubApiUrl}/users/${encodeURIComponent(login)}`, {
+    authorization: `Bearer ${token}`,
+    'x-github-api-version': '2022-11-28',
+  });
+  if (user?.login !== login || user?.type !== 'Bot' || !Number.isInteger(user?.id) || user.id <= 0) {
+    throw fail(`GitHub has no bot account ${login}`);
+  }
+  return { name: login, email: `${user.id}+${login}@users.noreply.github.com` };
+}
+
+export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot, dataDir, exec = defaultExec, rpcImpl = rpc, home = homedir(), claudeConfigDir = process.env.CLAUDE_CONFIG_DIR, githubApiUrl = GITHUB_API, fetchImpl = fetch }) {
   if (typeof feature !== 'string' || !FEATURE.test(feature)) {
     throw fail(`The feature must be lowercase letters, digits and dashes (at most ${MAX_FEATURE}): ${JSON.stringify(feature)}`);
   }
@@ -399,6 +432,8 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     // 4. The factory's cache, fetched as the new lead.
     step = 'getting a GitHub token';
     const { token } = await rpcImpl(creds, 'github.token', { lead: { leadId: lead.leadId, key: lead.key } });
+    step = "finding the App's bot account";
+    const bot = await appBotIdentity({ factoryUrl, token, githubApiUrl, fetchImpl });
     step = 'preparing the cache';
     const remoteUrl = `https://github.com/${repo}.git`;
     if (!existsSync(cache)) {
@@ -433,8 +468,8 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     mkdirSync(dirname(worktree), { recursive: true });
     await exec('git', ['clone', '-q', '--no-checkout', '--shared', cache, worktree], { env: gitEnv(undefined, [['protocol.file.allow', 'always']]) });
     await leadGit(['remote', 'set-url', 'origin', remoteUrl]);
-    await leadGit(['config', 'user.name', BOT_NAME]);
-    await leadGit(['config', 'user.email', BOT_EMAIL]);
+    await leadGit(['config', 'user.name', bot.name]);
+    await leadGit(['config', 'user.email', bot.email]);
     await setHelper((args) => leadGit(['config', ...args]), pluginRoot, dataDir);
     if (prNumber !== undefined) await leadGit(['checkout', '-q', '--track', '-b', branch, `origin/${branch}`]);
     else {

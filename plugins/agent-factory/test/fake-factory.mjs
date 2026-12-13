@@ -1,4 +1,5 @@
-// A fake Factory HTTP server for tests: POST /api/rpc/<op> with the real reply envelope.
+// A fake Factory HTTP server for tests: POST /api/rpc/<op> with the real reply envelope, plus
+// plain GET routes.
 import { createServer } from 'node:http';
 import { createServer as createTlsServer } from 'node:https';
 
@@ -20,6 +21,16 @@ export async function startFakeFactory(handlers = {}, { tls } = {}) {
       res.writeHead(status, { 'content-type': 'application/json' });
       res.end(JSON.stringify(body));
     };
+    // Plain GET routes (Factory's /api/capabilities, GitHub's REST API in tests): a handler named
+    // `GET <path>` returns { status?, body } and the body is sent as is, with no envelope.
+    if (req.method === 'GET') {
+      const path = decodeURIComponent((req.url ?? '').split('?')[0]);
+      calls.push({ op: `GET ${path}`, auth: req.headers.authorization });
+      const handler = table[`GET ${path}`];
+      if (!handler) return send(404, { message: 'Not Found' });
+      const out = await handler();
+      return send(out.status ?? 200, out.body);
+    }
     const m = /^\/api\/rpc\/([^/?]+)/.exec(req.url ?? '');
     if (req.method !== 'POST' || !m) return send(404, { ok: false, error: { code: 'not_found', message: 'no route' } });
     // A malformed path, bad JSON or a client that hangs up mid-body is answered (or dropped),

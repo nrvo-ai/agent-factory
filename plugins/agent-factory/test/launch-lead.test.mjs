@@ -119,6 +119,9 @@ async function setup(opts = {}) {
       return { leadId: 'lead_1', key: LEAD_KEY, label: `lead:${input.feature}` };
     },
     'github.token': () => ({ token: GH_TOKEN, expiresAt: new Date(Date.now() + 3600_000).toISOString(), repoFullName: 'o/r' }),
+    'GET /api/capabilities': () => ({ body: { ok: true, data: { github: true, appSlug: 'test-factory' } } }),
+    // GitHub's REST API (the same fake server stands in for it): the App's bot account.
+    'GET /users/test-factory[bot]': () => ({ body: { login: 'test-factory[bot]', id: 4242, type: 'Bot' } }),
   });
   const dataDir = join(root, 'data');
   mkdirSync(dataDir);
@@ -176,6 +179,7 @@ const launch = (s, extra = {}) =>
     dataDir: s.dataDir,
     exec: s.exec,
     home: s.home,
+    githubApiUrl: s.f.url,
     claudeConfigDir: null,
     ...extra,
   });
@@ -217,8 +221,11 @@ test('creates the cache, the lead clone, lead file, settings and exclude, and st
     assert.equal(helpers.length, 2);
     assert.equal(helpers[0], '');
     assert.equal(helpers[1], `!env -u NO_PROXY -u no_proxy node --use-env-proxy '${HELPER}' '${s.dataDir}'`);
-    assert.equal(git(s.clone, 'config', '--local', 'user.name'), 'agent-factory[bot]');
-    assert.equal(git(s.clone, 'config', '--local', 'user.email'), 'agent-factory@users.noreply.github.com');
+    // Commits are the App's bot account's: its slug from Factory, its id from GitHub.
+    assert.equal(git(s.clone, 'config', '--local', 'user.name'), 'test-factory[bot]');
+    assert.equal(git(s.clone, 'config', '--local', 'user.email'), '4242+test-factory[bot]@users.noreply.github.com');
+    // GitHub was asked with the lead's installation token.
+    assert.equal(s.f.calls.find((c) => c.op === 'GET /users/test-factory[bot]').auth, `Bearer ${GH_TOKEN}`);
     // Pushing needs no -u (which would write .git/config from the sandbox): the branch already
     // tracks its namesake on origin.
     assert.equal(git(s.clone, 'config', '--local', 'push.autoSetupRemote'), 'true');
@@ -691,7 +698,7 @@ test('the lead session ignores the person\'s git identity and url rewrites', asy
     for (const k of Object.keys(env)) if (/^GIT_CONFIG_(KEY_|VALUE_)/.test(k)) delete env[k];
     const leadGit = (...args) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8', env }).trim();
     leadGit('commit', '-q', '--allow-empty', '-m', 'work');
-    assert.equal(leadGit('log', '-1', '--format=%an <%ae>|%cn <%ce>'), 'agent-factory[bot] <agent-factory@users.noreply.github.com>|agent-factory[bot] <agent-factory@users.noreply.github.com>');
+    assert.equal(leadGit('log', '-1', '--format=%an <%ae>|%cn <%ce>'), 'test-factory[bot] <4242+test-factory[bot]@users.noreply.github.com>|test-factory[bot] <4242+test-factory[bot]@users.noreply.github.com>');
     assert.equal(leadGit('ls-remote', '--get-url', 'origin'), 'https://github.com/o/r.git');
     // A plain `git push` publishes the new branch under its own name (GitHub stood in for by the
     // bare repo, and no credential needed for a local path).
@@ -731,6 +738,28 @@ test('a failure after register blocks the card with the lead key', async () => {
     await s.f.close();
   }
 });
+
+for (const [name, handlers] of [
+  ['Factory names no App', { 'GET /api/capabilities': () => ({ body: { ok: true, data: { github: false, appSlug: null } } }) }],
+  ['the slug is malformed', { 'GET /api/capabilities': () => ({ body: { ok: true, data: { github: true, appSlug: 'x/../y' } } }) }],
+  ['GitHub has no such bot', { 'GET /users/test-factory[bot]': () => ({ status: 404, body: { message: 'Not Found' } }) }],
+  ['GitHub answers with a user that is not a bot', { 'GET /users/test-factory[bot]': () => ({ body: { login: 'test-factory[bot]', id: 7, type: 'User' } }) }],
+]) {
+  test(`launch blocks the card when the App's bot account can't be found: ${name}`, async () => {
+    const s = await setup();
+    for (const [op, fn] of Object.entries(handlers)) s.f.setHandler(op, fn);
+    try {
+      await assert.rejects(launch(s), /launch failed: finding the App's bot account/);
+      const move = s.moves.at(-1);
+      assert.equal(move.lane, 'blocked');
+      assert.match(move.reason, /finding the App's bot account/);
+      // Nothing was cloned with a guessed commit author: the lookup comes before the clone.
+      assert.equal(existsSync(s.clone), false);
+    } finally {
+      await s.f.close();
+    }
+  });
+}
 
 test('a failure to block the card is reported, not thrown over the original error', async () => {
   const s = await setup();
