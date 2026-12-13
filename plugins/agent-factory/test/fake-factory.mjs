@@ -20,14 +20,18 @@ export async function startFakeFactory(handlers = {}) {
     };
     const m = /^\/api\/rpc\/([^/?]+)/.exec(req.url ?? '');
     if (req.method !== 'POST' || !m) return send(404, { ok: false, error: { code: 'not_found', message: 'no route' } });
-    const op = decodeURIComponent(m[1]);
-    let raw = '';
-    for await (const chunk of req) raw += chunk;
+    // A malformed path, bad JSON or a client that hangs up mid-body is answered (or dropped),
+    // never left as an unhandled rejection that would crash the test process.
+    let op;
     let input = {};
     try {
+      op = decodeURIComponent(m[1]);
+      let raw = '';
+      for await (const chunk of req) raw += chunk;
       input = raw ? JSON.parse(raw) : {};
     } catch {
-      return send(400, { ok: false, error: { code: 'bad_request', message: 'bad json' } });
+      if (res.destroyed || req.destroyed) return;
+      return send(400, { ok: false, error: { code: 'bad_request', message: 'bad path or body' } });
     }
     calls.push({ op, input, auth: req.headers.authorization });
     const handler = table[op];

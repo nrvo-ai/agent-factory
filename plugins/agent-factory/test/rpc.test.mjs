@@ -64,3 +64,41 @@ test('rpc never puts the token in the error message', async () => {
     await f.close();
   }
 });
+
+test('rpc aborts a call that outlives timeoutMs as unavailable', async () => {
+  const f = await startFakeFactory({ 'inbox.wait': () => new Promise(() => {}) });
+  try {
+    const started = Date.now();
+    await assert.rejects(
+      rpc({ factoryUrl: f.url, token: 't' }, 'inbox.wait', {}, { timeoutMs: 50 }),
+      (e) => e instanceof FactoryError && e.code === 'unavailable' && e.status === 0,
+    );
+    assert.ok(Date.now() - started < 2_000);
+  } finally {
+    await f.close();
+  }
+});
+
+test('the fake factory answers a malformed op path and survives a dropped request', async () => {
+  const f = await startFakeFactory({ ping: () => 'pong' });
+  try {
+    const res = await fetch(`${f.url}/api/rpc/%E0%A4%A`, { method: 'POST', body: '{}' });
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).error.code, 'bad_request');
+
+    // A client that sends half a body and hangs up.
+    const { request } = await import('node:http');
+    await new Promise((resolve) => {
+      const req = request(`${f.url}/api/rpc/ping`, { method: 'POST', headers: { 'content-length': '100' } });
+      req.on('error', () => {});
+      req.write('{"a":', () => {
+        req.destroy();
+        setTimeout(resolve, 50);
+      });
+    });
+
+    assert.equal(await rpc({ factoryUrl: f.url, token: 't' }, 'ping', {}), 'pong');
+  } finally {
+    await f.close();
+  }
+});

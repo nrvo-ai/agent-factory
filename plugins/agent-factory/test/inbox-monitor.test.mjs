@@ -1,0 +1,241 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { STATE_FILE } from '../scripts/lib/agent.mjs';
+import { writeSettings } from '../scripts/lib/settings.mjs';
+import { runMonitor } from '../scripts/inbox-monitor.mjs';
+import { startFakeFactory } from './fake-factory.mjs';
+
+const MIN = 60_000;
+
+function msg(id, extra = {}) {
+  return {
+    id,
+    kind: 'comment',
+    cardId: 'card_1',
+    repoFullName: 'acme/web',
+    number: 42,
+    url: 'https://github.com/acme/web/issues/42#c1',
+    authorLogin: 'alice',
+    authorAssociation: 'MEMBER',
+    body: 'secret GitHub text',
+    createdAt: '2026-12-13T00:00:00Z',
+    ...extra,
+  };
+}
+
+const lineFor = (m) =>
+  `factory: ${m.kind} on ${m.repoFullName}#${m.number} (card ${m.cardId}, message ${m.id}). Read it with inbox_wait, then inbox_ack.`;
+
+// A session folder with a state file, a data folder with credentials, a fake clock and a
+// recording sleep that advances the clock instead of waiting.
+async function setup(role, handlers = {}) {
+  const f = await startFakeFactory({
+    'orchestrator.heartbeat': () => ({ ok: true }),
+    'leads.heartbeat': () => ({ ok: true }),
+    ...handlers,
+  });
+  const cwd = mkdtempSync(join(tmpdir(), 'af-mon-'));
+  const dataDir = mkdtempSync(join(tmpdir(), 'af-mon-data-'));
+  if (role === 'orchestrator') writeSettings(join(cwd, STATE_FILE), { role, orchestrator_id: 'orc_1', key: 'fak_o' });
+  if (role === 'lead') writeSettings(join(cwd, STATE_FILE), { role, lead_id: 'lead_1', key: 'fak_l' });
+  writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: f.url, token: 'tok' }));
+  const clock = { t: 0 };
+  const lines = [];
+  const sleeps = [];
+  const ac = new AbortController();
+  const run = () =>
+    runMonitor({
+      cwd,
+      dataDir,
+      out: (line) => lines.push(line),
+      now: () => clock.t,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        clock.t += ms;
+      },
+      signal: ac.signal,
+    });
+  return { f, cwd, dataDir, clock, lines, sleeps, ac, run };
+}
+
+// An inbox.wait handler that plays `steps` in order (each: advance the clock, then return
+// messages or an error), then stops the monitor.
+function script(env, steps) {
+  let i = 0;
+  return () => {
+    const step = steps[i++];
+    if (!step) {
+      env.ac.abort();
+      return [];
+    }
+    env.clock.t += step.advance ?? 55_000;
+    return step.error ? { error: step.error } : (step.messages ?? []);
+  };
+}
+
+const waits = (f) => f.calls.filter((c) => c.op === 'inbox.wait');
+
+test('stays silent without a lead or orchestrator file', async () => {
+  const env = await setup(null);
+  try {
+    assert.equal(await env.run(), 'no-agent');
+    assert.deepEqual(env.lines, []);
+    assert.deepEqual(env.f.calls, []);
+  } finally {
+    await env.f.close();
+  }
+});
+
+test('stays silent without credentials', async () => {
+  const env = await setup('lead');
+  try {
+    const lines = [];
+    const r = await runMonitor({ cwd: env.cwd, dataDir: mkdtempSync(join(tmpdir(), 'af-empty-')), out: (l) => lines.push(l) });
+    assert.equal(r, 'no-agent');
+    assert.deepEqual(lines, []);
+    assert.deepEqual(env.f.calls, []);
+  } finally {
+    await env.f.close();
+  }
+});
+
+test('prints one line per message in the exact format', async () => {
+  const env = await setup('lead');
+  const a = msg('msg_1');
+  const b = msg('msg_2', { kind: 'review', repoFullName: 'acme/api', number: 7, cardId: 'card_9' });
+  env.f.setHandler('inbox.wait', script(env, [{ messages: [a, b] }]));
+  try {
+    assert.equal(await env.run(), 'aborted');
+    assert.deepEqual(env.lines, [
+      'factory: comment on acme/web#42 (card card_1, message msg_1). Read it with inbox_wait, then inbox_ack.',
+      'factory: review on acme/api#7 (card card_9, message msg_2). Read it with inbox_wait, then inbox_ack.',
+    ]);
+    assert.deepEqual(waits(env.f)[0].input, { agent: { leadId: 'lead_1', key: 'fak_l' }, waitSec: 55 });
+    assert.equal(waits(env.f)[0].auth, 'Bearer tok');
+    assert.ok(!env.lines.some((l) => l.includes('secret GitHub text')));
+  } finally {
+    await env.f.close();
+  }
+});
+
+test('prints a message once, then nudges after 10 minutes', async () => {
+  const env = await setup('lead');
+  const a = msg('msg_1');
+  env.f.setHandler(
+    'inbox.wait',
+    script(env, [
+      { messages: [a] },
+      { messages: [a] },
+      { messages: [a] },
+      { advance: 10 * MIN, messages: [a] },
+      { messages: [a] },
+    ]),
+  );
+  try {
+    await env.run();
+    assert.deepEqual(env.lines, [lineFor(a), lineFor(a)]);
+  } finally {
+    await env.f.close();
+  }
+});
+
+test('sends a heartbeat every 60 seconds', async () => {
+  const env = await setup('orchestrator');
+  const beats = [];
+  env.f.setHandler('orchestrator.heartbeat', (input) => {
+    beats.push({ t: env.clock.t, input });
+    return { ok: true };
+  });
+  env.f.setHandler('inbox.wait', script(env, Array.from({ length: 5 }, () => ({ advance: 30_000 }))));
+  try {
+    await env.run();
+    assert.deepEqual(
+      beats.map((b) => b.t),
+      [0, 60_000, 120_000],
+    );
+    assert.deepEqual(beats[0].input, { orchestratorId: 'orc_1', key: 'fak_o' });
+  } finally {
+    await env.f.close();
+  }
+
+  const lead = await setup('lead');
+  try {
+    lead.f.setHandler('inbox.wait', script(lead, [{}]));
+    await lead.run();
+    const hb = lead.f.calls.filter((c) => c.op === 'leads.heartbeat');
+    assert.deepEqual(hb[0].input, { lead: { leadId: 'lead_1', key: 'fak_l' } });
+  } finally {
+    await lead.f.close();
+  }
+});
+
+test('a parked lead prints once and stops', async () => {
+  const env = await setup('lead', {
+    'leads.heartbeat': () => ({ error: { code: 'not_found', message: 'no active lead' } }),
+  });
+  env.f.setHandler('inbox.wait', script(env, [{}, {}]));
+  try {
+    assert.equal(await env.run(), 'parked');
+    assert.deepEqual(env.lines, ['factory: lead parked']);
+    assert.equal(env.f.calls.filter((c) => c.op === 'leads.heartbeat').length, 1);
+    assert.deepEqual(env.sleeps, []);
+  } finally {
+    await env.f.close();
+  }
+});
+
+test('recovers after the server comes back', async () => {
+  const env = await setup('lead');
+  const down = { error: { code: 'unavailable', message: 'down' }, advance: 0 };
+  const a = msg('msg_1');
+  const b = msg('msg_2');
+  env.f.setHandler('inbox.wait', script(env, [down, down, down, { messages: [a] }]));
+  try {
+    await env.run();
+    assert.deepEqual(env.lines, ['factory: cannot reach Factory (unavailable), retrying', lineFor(a)]);
+    assert.deepEqual(env.sleeps, [5_000, 10_000, 20_000]);
+  } finally {
+    await env.f.close();
+  }
+
+  // The backoff caps at 60 s, warns once per outage, and both reset after a success.
+  const env2 = await setup('lead');
+  env2.f.setHandler(
+    'inbox.wait',
+    script(env2, [down, down, down, down, down, down, {}, down, down, down, { messages: [b] }]),
+  );
+  try {
+    await env2.run();
+    const warn = 'factory: cannot reach Factory (unavailable), retrying';
+    assert.deepEqual(env2.lines, [warn, warn, lineFor(b)]);
+    assert.deepEqual(env2.sleeps, [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 5_000, 10_000, 20_000]);
+  } finally {
+    await env2.f.close();
+  }
+});
+
+test('the orchestrator prints a reconcile tick every 30 minutes; a lead never does', async () => {
+  const tick = 'factory: reconcile tick';
+  const steps = () => Array.from({ length: 7 }, () => ({ advance: 10 * MIN }));
+  const orc = await setup('orchestrator');
+  orc.f.setHandler('inbox.wait', script(orc, steps()));
+  try {
+    await orc.run();
+    // Loop tops at 0, 10, …, 70 min: ticks at 30 and 60 min.
+    assert.deepEqual(orc.lines, [tick, tick]);
+  } finally {
+    await orc.f.close();
+  }
+
+  const lead = await setup('lead');
+  lead.f.setHandler('inbox.wait', script(lead, steps()));
+  try {
+    await lead.run();
+    assert.deepEqual(lead.lines, []);
+  } finally {
+    await lead.f.close();
+  }
+});
