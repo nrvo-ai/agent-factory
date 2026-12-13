@@ -1,7 +1,7 @@
 // The launcher: turns a claimed card into a running lead in its own clone and tmux session.
-//   node launch-lead.mjs <orchestratorDir> <cardId> <feature>   (reads CLAUDE_PLUGIN_DATA)
-//   node launch-lead.mjs --relaunch [--nudge] <orchestratorDir> <leadDir>   (reads CLAUDE_PLUGIN_DATA;
-//     --nudge types a resume prompt into the restarted session)
+//   node launch-lead.mjs [--data-dir <dir>] <orchestratorDir> <cardId> <feature>
+//   node launch-lead.mjs [--data-dir <dir>] --relaunch <orchestratorDir> <leadDir>
+// The plugin data folder is --data-dir, else CLAUDE_PLUGIN_DATA.
 // Prints the result as JSON on stdout (never a key). Exits 1 with a message on failure.
 //
 // Layout, all under clones_dir (the factory's own, never the person's clones):
@@ -16,7 +16,7 @@
 
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir, hostname, tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -60,6 +60,9 @@ function leadEnv({ claudeConfigDir, ghConfigDir }) {
     'env', ...unset.flatMap((v) => ['-u', v]),
     ...(claudeConfigDir ? [`CLAUDE_CONFIG_DIR=${claudeConfigDir}`] : []),
     'GIT_ASKPASS=', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', `GH_CONFIG_DIR=${ghConfigDir}`,
+    // Marks the session as the lead: the monitor, the stop gate and the lead skill act as a lead
+    // only with it, so a person's own `claude` in a lead folder never does.
+    'AGENT_FACTORY_LEAD=1',
   ];
 }
 
@@ -97,9 +100,45 @@ async function defaultExec(cmd, args, opts = {}) {
 const fail = (message) => new Error(message);
 // A failure that blocks the card with this reason, and exits with it as the message.
 const blocking = (reason) => Object.assign(new Error(reason), { blockReason: reason });
-const trustNeeded = (clone) => blocking(`trust needed: run claude once in ${clone} and accept, then reply on the card`);
+const trustNeeded = (clone) => blocking(`trust needed: run \`claude\` once in ${clone}, accept, then /exit`);
 const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const expandHome = (p, home) => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p);
+// clones_dir from the orchestrator's file: `~` is the home folder, and a relative path is taken
+// from the orchestrator's folder (never from wherever the launcher happens to run).
+const clonesDirOf = (orc, orchestratorDir, home) => resolve(orchestratorDir, expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
+const LEAD_ID = /^[A-Za-z0-9_-]{1,100}$/;
+
+// The lead's settings in a file only the launcher writes, outside the lead's folder:
+// `<dataDir>/leads/<leadId>.settings.json` (folder 0700, file 0600). The lead's claude starts
+// with it as --settings, which ranks above the folder's own settings files.
+function writeOwnedSettings(dataDir, leadId, settings) {
+  if (!LEAD_ID.test(String(leadId))) throw fail(`Not a lead id: ${JSON.stringify(leadId)}`);
+  const dir = join(dataDir, 'leads');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  chmodSync(dir, 0o700);
+  const file = join(dir, `${leadId}.settings.json`);
+  writeAtomic(file, `${JSON.stringify(settings, null, 2)}\n`);
+  return file;
+}
+
+// Whether Claude Code has a conversation to `--continue` in `folder`: a transcript in
+// `<config>/projects/<folder with every other character than a letter or digit as ->`.
+function hasConversation(configDir, folder) {
+  const paths = new Set([folder]);
+  try {
+    paths.add(realpathSync(folder));
+  } catch {
+    // Only the path as given.
+  }
+  for (const path of paths) {
+    try {
+      if (readdirSync(join(configDir, 'projects', path.replace(/[^a-zA-Z0-9]/g, '-'))).some((f) => f.endsWith('.jsonl'))) return true;
+    } catch {
+      // No such folder.
+    }
+  }
+  return false;
+}
 
 // The environment for every git call: no global or system config, no prompts or askpass, none
 // of the person's credentials, nothing inherited that could point git elsewhere. With a token,
@@ -308,7 +347,7 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
   }
   const prNumber = card.source === 'pr' && Number.isInteger(card.sourceNumber) ? card.sourceNumber : undefined;
   const factoryUrl = typeof orc.factory_url === 'string' && orc.factory_url ? normalizeFactoryUrl(orc.factory_url) : creds.factoryUrl;
-  const clonesDir = resolve(expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
+  const clonesDir = clonesDirOf(orc, orchestratorDir, home);
   const [owner, name] = repo.split('/');
   const cache = join(clonesDir, owner, `${name}.git`);
   const leadDirOf = (f) => join(clonesDir, owner, name, `af-${f}`);
@@ -396,7 +435,14 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     await leadGit(['config', 'user.email', BOT_EMAIL]);
     await setHelper((args) => leadGit(['config', ...args]), pluginRoot, dataDir);
     if (prNumber !== undefined) await leadGit(['checkout', '-q', '--track', '-b', branch, `origin/${branch}`]);
-    else await leadGit(['checkout', '-q', '--no-track', '-b', branch, `origin/${defaultBranch}`]);
+    else {
+      await leadGit(['checkout', '-q', '--no-track', '-b', branch, `origin/${defaultBranch}`]);
+      // A plain `git push` publishes the branch under its own name: the lead never needs
+      // `push -u`, which writes .git/config from inside the sandbox.
+      await leadGit(['config', `branch.${branch}.remote`, 'origin']);
+      await leadGit(['config', `branch.${branch}.merge`, `refs/heads/${branch}`]);
+    }
+    await leadGit(['config', 'push.autoSetupRemote', 'true']);
 
     // 6. The lead's files.
     step = 'writing the lead files';
@@ -418,15 +464,17 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
       tmux_session: tmuxSession,
       orchestrator_dir: orchestratorDir,
     });
-    let extraDomains = [];
+    let repoFile = {};
     try {
-      const domains = readSettings(join(worktree, '.claude', 'agent-factory.md'))?.data?.allowed_domains;
-      if (Array.isArray(domains)) extraDomains = domains.filter((d) => typeof d === 'string');
+      repoFile = readSettings(join(worktree, '.claude', 'agent-factory.md'))?.data ?? {};
     } catch {
-      // A malformed repo file adds no domains.
+      // A malformed repo file adds nothing.
     }
-    const settings = leadSettings({ factoryHost: new URL(factoryUrl).hostname, extraDomains, home });
+    const extraDomains = Array.isArray(repoFile.allowed_domains) ? repoFile.allowed_domains.filter((d) => typeof d === 'string') : [];
+    const settings = leadSettings({ factoryHost: new URL(factoryUrl).hostname, extraDomains, docker: repoFile.docker === true, home });
+    // Also in the folder, so a person's own `claude` there gets the same sandbox.
     writeAtomic(join(worktree, '.claude', 'settings.local.json'), `${JSON.stringify(settings, null, 2)}\n`);
+    const settingsFile = writeOwnedSettings(dataDir, lead.leadId, settings);
 
     const excludeFile = join(worktree, '.git', 'info', 'exclude');
     const exclude = existsSync(excludeFile) ? readFileSync(excludeFile, 'utf8') : '';
@@ -452,7 +500,7 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
     if (!ensureCloneTrust({ home, clone: worktree, clonesDir, grant: orc.trust_clones === true, claudeConfigDir })) throw trustNeeded(worktree);
     step = 'starting tmux';
     const env = leadEnv({ claudeConfigDir, ghConfigDir: emptyGhConfigDir(dataDir) });
-    await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--permission-mode', 'auto', FIRST_PROMPT], {});
+    await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--settings', settingsFile, '--permission-mode', 'auto', FIRST_PROMPT], {});
   } catch (e) {
     const reason = e?.blockReason ?? `launch failed: ${step}`;
     try {
@@ -466,15 +514,21 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
   return { leadId: lead.leadId, label: lead.label, worktree, tmuxSession };
 }
 
-// Restarts a lead whose tmux session is gone, continuing its last conversation. Two relaunches
-// within an hour mean it crashed twice: nothing starts, and the orchestrator blocks the card.
+// Restarts a lead whose tmux session is gone, continuing its last conversation with a prompt
+// to resume. Only the card's own, active lead is restarted (asked of Factory with the person's
+// token): a parked lead (its PR closed) or a retired one (removed by a person, or left after its
+// merge) never is; the result names its state. A lead folder with no conversation yet (it never
+// started, e.g. waiting for trust) starts afresh with the first prompt, which is no crash. Two
+// relaunches within an hour mean it crashed twice: nothing starts, and the orchestrator blocks
+// the card. Only relaunches that start something are recorded, so the count clears an hour after
+// the last one.
 // The lead can write its own file, so nothing that grants trust or picks a path comes from it
 // unchecked: the orchestrator (its folder given by the caller) supplies clones_dir and
 // trust_clones, must list the lead folder in its leads.json, and the folder must be
 // <clones_dir>/<owner>/<repo>/<tmux_session>. `worktree` is the lead's folder.
 export async function relaunchLead({
   worktree, orchestratorDir, pluginRoot, dataDir, exec = defaultExec, rpcImpl = rpc, home = homedir(),
-  claudeConfigDir = process.env.CLAUDE_CONFIG_DIR, now = Date.now(), nudge = false,
+  claudeConfigDir = process.env.CLAUDE_CONFIG_DIR, now = Date.now(),
 }) {
   if (!orchestratorDir || !isAbsolute(orchestratorDir)) throw fail('The orchestrator folder must be an absolute path');
   if (!dataDir || !isAbsolute(dataDir)) throw fail('The plugin data folder must be an absolute path (CLAUDE_PLUGIN_DATA)');
@@ -494,60 +548,73 @@ export async function relaunchLead({
   const tmuxSession = data?.tmux_session;
   if (data?.role !== 'lead' || typeof tmuxSession !== 'string' || !TMUX_SESSION.test(tmuxSession)) throw fail(`No lead in ${worktree}`);
   if (!validRepo(data.repo)) throw fail(`The lead in ${worktree} has no usable repo`);
-  const clonesDir = resolve(expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
+  if (!LEAD_ID.test(String(data.lead_id))) throw fail(`The lead in ${worktree} has no usable lead id`);
+  const clonesDir = clonesDirOf(orc, orchestratorDir, home);
   const repoDir = join(clonesDir, ...data.repo.split('/'));
   if (resolve(worktree) !== join(repoDir, tmuxSession)) throw fail(`${worktree} is not the lead folder ${join(repoDir, tmuxSession)}`);
   if (await succeeds(exec('tmux', ['has-session', '-t', `=${tmuxSession}`], {}))) {
     return { tmuxSession, relaunched: false, crashedTwice: false };
   }
+  // Is it still the card's working lead? Factory decides, not the lead file or the card's lane.
+  const creds = loadCredentials(dataDir);
+  if (!creds) throw fail('No Factory credentials saved; start a Claude Code session with the plugin configured');
+  const card = await rpcImpl(creds, 'cards.get', { cardId: data.card_id });
+  const leadState = card?.lead?.id === data.lead_id ? card.lead.state : 'retired';
+  if (leadState !== 'active') return { tmuxSession, relaunched: false, crashedTwice: false, leadState };
   // The same trust check as a launch; an untrusted clone blocks the card and starts nothing.
   if (!ensureCloneTrust({ home, clone: worktree, clonesDir, grant: orc.trust_clones === true, claudeConfigDir })) {
     const err = trustNeeded(worktree);
-    const creds = dataDir ? loadCredentials(dataDir) : null;
     try {
-      if (!creds) throw new FactoryError('unauthenticated', 'no credentials');
       await rpcImpl(creds, 'cards.move', { agent: { leadId: data.lead_id, key: data.key }, cardId: data.card_id, lane: 'blocked', reason: err.blockReason });
     } catch (moveError) {
       throw fail(`${err.message} (could not block the card: ${moveError?.code ?? 'error'})`);
     }
     throw fail(`${err.message} (the card is now blocked)`);
   }
+  const fresh = !hasConversation(claudeConfigDir || join(home, '.claude'), worktree);
   const past = Array.isArray(data.relaunches) ? data.relaunches.filter((t) => typeof t === 'string') : [];
-  const relaunches = [...past, new Date(now).toISOString()].slice(-KEEP_RELAUNCHES);
-  // The lead may have turned .claude into a link to somewhere else.
-  leadFolder(worktree, ['.claude']);
-  writeSettings(file, { ...data, relaunches }, settings.body);
-  const recent = relaunches.filter((t) => {
+  const recent = past.filter((t) => {
     const age = now - Date.parse(t);
     return age >= 0 && age < HOUR_MS;
   });
-  if (recent.length >= 2) return { tmuxSession, relaunched: false, crashedTwice: true };
+  if (!fresh && recent.length >= 1) return { tmuxSession, relaunched: false, crashedTwice: true, leadState };
+  // The lead may have turned .claude into a link to somewhere else.
+  leadFolder(worktree, ['.claude']);
+  if (!fresh) writeSettings(file, { ...data, relaunches: [...past, new Date(now).toISOString()].slice(-KEEP_RELAUNCHES) }, settings.body);
   await rewriteLeadHelper(exec, worktree, pluginRoot, dataDir);
-  const env = leadEnv({ claudeConfigDir, ghConfigDir: emptyGhConfigDir(dataDir) });
-  await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--continue', '--permission-mode', 'auto'], {});
-  // `claude --continue` starts with no prompt, so the lead would sit idle until a message came.
-  // The pane's terminal holds the typed text until Claude Code reads its input.
-  if (nudge) {
-    await exec('tmux', ['send-keys', '-t', `=${tmuxSession}:`, '-l', RESUME_PROMPT], {});
-    await exec('tmux', ['send-keys', '-t', `=${tmuxSession}:`, 'Enter'], {});
+  // The launcher's own settings file for this lead; written again if it is gone (e.g. the plugin
+  // data folder moved). Nothing in it comes from the lead's folder.
+  let settingsFile = join(dataDir, 'leads', `${data.lead_id}.settings.json`);
+  if (!existsSync(settingsFile)) {
+    const factoryUrl = typeof orc.factory_url === 'string' && orc.factory_url ? normalizeFactoryUrl(orc.factory_url) : creds.factoryUrl;
+    settingsFile = writeOwnedSettings(dataDir, data.lead_id, leadSettings({ factoryHost: new URL(factoryUrl).hostname, home }));
   }
-  return { tmuxSession, relaunched: true, crashedTwice: false };
+  const env = leadEnv({ claudeConfigDir, ghConfigDir: emptyGhConfigDir(dataDir) });
+  // The prompt is claude's positional argument, so the restarted session acts on it at once
+  // (checked with `claude --continue` on Claude Code 2.1.346, tmux 3.7c).
+  const start = fresh ? ['--permission-mode', 'auto', FIRST_PROMPT] : ['--continue', '--permission-mode', 'auto', RESUME_PROMPT];
+  await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--settings', settingsFile, ...start], {});
+  return { tmuxSession, relaunched: true, crashedTwice: false, fresh, leadState };
 }
+
+const USAGE = 'usage: launch-lead.mjs [--data-dir <dir>] <orchestratorDir> <cardId> <feature> | [--data-dir <dir>] --relaunch <orchestratorDir> <leadDir>';
 
 async function main(argv) {
   const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)));
-  const dataDir = process.env.CLAUDE_PLUGIN_DATA;
-  if (argv[0] === '--relaunch') {
-    const nudge = argv[1] === '--nudge';
-    const rest = argv.slice(nudge ? 2 : 1);
-    if (rest.length === 2 && !rest.some((a) => a.startsWith('-'))) {
-      return relaunchLead({ orchestratorDir: resolve(rest[0]), worktree: resolve(rest[1]), pluginRoot, dataDir, nudge });
-    }
+  let args = argv;
+  let dataDir = process.env.CLAUDE_PLUGIN_DATA;
+  if (args[0] === '--data-dir') {
+    if (!args[1]) throw fail(USAGE);
+    dataDir = resolve(args[1]);
+    args = args.slice(2);
   }
-  if (argv.length !== 3 || argv[0].startsWith('-')) {
-    throw fail('usage: launch-lead.mjs <orchestratorDir> <cardId> <feature> | --relaunch [--nudge] <orchestratorDir> <worktree>');
+  if (args[0] === '--relaunch') {
+    const rest = args.slice(1);
+    if (rest.length !== 2 || rest.some((a) => a.startsWith('-'))) throw fail(USAGE);
+    return relaunchLead({ orchestratorDir: resolve(rest[0]), worktree: resolve(rest[1]), pluginRoot, dataDir });
   }
-  const [orchestratorDir, cardId, feature] = argv;
+  if (args.length !== 3 || args[0].startsWith('-')) throw fail(USAGE);
+  const [orchestratorDir, cardId, feature] = args;
   return launchLead({ orchestratorDir: resolve(orchestratorDir), cardId, feature, pluginRoot, dataDir });
 }
 

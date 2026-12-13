@@ -34,8 +34,16 @@ const leadEnvArgs = (dataDir, claudeConfigDir = null) => [
   'env',
   ...[...PERSON_AUTH_VARS, ...GIT_LOCATION_VARS, ...GIT_TRACE_VARS, ...(claudeConfigDir ? [] : ['CLAUDE_CONFIG_DIR'])].flatMap((v) => ['-u', v]),
   ...(claudeConfigDir ? [`CLAUDE_CONFIG_DIR=${claudeConfigDir}`] : []),
-  'GIT_ASKPASS=', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', `GH_CONFIG_DIR=${join(dataDir, 'gh-empty')}`,
+  'GIT_ASKPASS=', 'GIT_CONFIG_GLOBAL=/dev/null', 'GIT_CONFIG_NOSYSTEM=1', `GH_CONFIG_DIR=${join(dataDir, 'gh-empty')}`, 'AGENT_FACTORY_LEAD=1',
 ];
+// The launcher-owned settings file the lead's claude starts with.
+const settingsArg = (dataDir, leadId = 'lead_1') => ['--settings', join(dataDir, 'leads', `${leadId}.settings.json`)];
+// A conversation Claude Code would continue in `folder` (its projects folder holds a transcript).
+function fakeConversation(configDir, folder) {
+  const dir = join(configDir, 'projects', folder.replace(/[^a-zA-Z0-9]/g, '-'));
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, 'c0ffee.jsonl'), '{}\n');
+}
 // The launcher's own git config, in front of its token header.
 const LAUNCHER_GIT_CONFIG = [
   ['core.hooksPath', '/dev/null'],
@@ -99,6 +107,7 @@ async function setup(opts = {}) {
       sourceNumber: 12,
       lane: 'starting',
       pull: null,
+      lead: { id: 'lead_1', state: 'active' },
       ...card,
     }),
     'leads.register': (input) => {
@@ -210,6 +219,11 @@ test('creates the cache, the lead clone, lead file, settings and exclude, and st
     assert.equal(helpers[1], `!node --use-env-proxy '${HELPER}' '${s.dataDir}'`);
     assert.equal(git(s.clone, 'config', '--local', 'user.name'), 'agent-factory[bot]');
     assert.equal(git(s.clone, 'config', '--local', 'user.email'), 'agent-factory@users.noreply.github.com');
+    // Pushing needs no -u (which would write .git/config from the sandbox): the branch already
+    // tracks its namesake on origin.
+    assert.equal(git(s.clone, 'config', '--local', 'push.autoSetupRemote'), 'true');
+    assert.equal(git(s.clone, 'config', '--local', 'branch.feat/csv-export.remote'), 'origin');
+    assert.equal(git(s.clone, 'config', '--local', 'branch.feat/csv-export.merge'), 'refs/heads/feat/csv-export');
 
     // The clone is on feat/csv-export from origin/trunk.
     assert.equal(git(worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), 'feat/csv-export');
@@ -243,6 +257,12 @@ test('creates the cache, the lead clone, lead file, settings and exclude, and st
       settings,
       leadSettings({ factoryHost: '127.0.0.1', extraDomains: ['*.ytimg.com'], home: s.home }),
     );
+    // The same settings in a launcher-owned file outside the lead's folder, which the lead's
+    // claude starts with (--settings ranks above the folder's own settings files).
+    const ownedFile = join(s.dataDir, 'leads', 'lead_1.settings.json');
+    assert.equal(statSync(ownedFile).mode & 0o777, 0o600);
+    assert.equal(statSync(join(s.dataDir, 'leads')).mode & 0o777, 0o700);
+    assert.deepEqual(JSON.parse(readFileSync(ownedFile, 'utf8')), settings);
 
     // Excluded from git, so the clone stays clean.
     const exclude = readFileSync(join(s.clone, '.git', 'info', 'exclude'), 'utf8').split('\n');
@@ -260,7 +280,7 @@ test('creates the cache, the lead clone, lead file, settings and exclude, and st
     assert.deepEqual(tmux[0].args, [
       'new-session', '-d', '-s', 'af-csv-export', '-c', worktree,
       ...leadEnvArgs(s.dataDir),
-      'claude', '--permission-mode', 'auto', 'You are a factory lead. Run /agent-factory:lead.',
+      'claude', ...settingsArg(s.dataDir), '--permission-mode', 'auto', 'You are a factory lead. Run /agent-factory:lead.',
     ]);
     assert.equal(s.calls.at(-1), tmux[0]);
 
@@ -426,7 +446,6 @@ test('lead settings deny force-push, merge and ready, and allow the Factory host
     sandbox: {
       enabled: true,
       autoAllowBashIfSandboxed: true,
-      excludedCommands: ['docker *', 'docker compose *'],
       network: {
         allowedDomains: ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org', 'factory.example', '*.ytimg.com'],
       },
@@ -437,7 +456,9 @@ test('lead settings deny force-push, merge and ready, and allow the Factory host
     },
     permissions: {
       deny: [
-        'Bash(git push --force*)', 'Bash(gh pr merge*)', 'Bash(gh pr ready*)',
+        'Bash(git push --force*)', 'Bash(git push --force-with-lease*)', 'Bash(git push -f*)',
+        'Bash(git push * --force*)', 'Bash(git push * -f*)', 'Bash(git push * +*)',
+        'Bash(gh pr merge*)', 'Bash(gh pr ready*)',
         'Bash(*gh-factory* pr merge*)', 'Bash(*gh-factory* pr ready*)',
         'Read(~/.ssh/**)', 'Read(~/.config/gh/**)', 'Read(~/.git-credentials)', 'Read(~/.netrc)', 'Read(~/.config/git/**)', 'Read(~/.gitconfig)',
       ],
@@ -446,9 +467,29 @@ test('lead settings deny force-push, merge and ready, and allow the Factory host
   // No duplicates, and no extra domains by default.
   const t = leadSettings({ factoryHost: 'github.com', home: '/h' });
   assert.deepEqual(t.sandbox.network.allowedDomains, ['github.com', 'api.github.com', '*.githubusercontent.com', 'registry.npmjs.org']);
+  // Docker leaves the sandbox only when the repo file asks for it.
+  assert.deepEqual(leadSettings({ factoryHost: 'f', home: '/h', docker: true }).sandbox.excludedCommands, ['docker *', 'docker compose *']);
+  assert.equal('excludedCommands' in leadSettings({ factoryHost: 'f', home: '/h', docker: 'yes' }).sandbox, false);
 });
 
-test('relaunch continues the session, and refuses after two relaunches within an hour', async () => {
+test('a repo file with docker: true lets the lead run Docker outside the sandbox', async () => {
+  const s = await setup();
+  try {
+    const src = join(s.root, 'src');
+    writeFileSync(join(src, '.claude', 'agent-factory.md'), '---\ndocker: true\n---\n');
+    git(src, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-q', '-am', 'docker');
+    git(src, 'push', '-q', s.bare, 'trunk');
+    const { worktree } = await launch(s);
+    const settings = JSON.parse(readFileSync(join(worktree, '.claude', 'settings.local.json'), 'utf8'));
+    assert.deepEqual(settings.sandbox.excludedCommands, ['docker *', 'docker compose *']);
+  } finally {
+    await s.f.close();
+  }
+});
+
+// A lead folder listed in an orchestrator's index, with a fake tmux (`alive` decides
+// has-session) and a fake Factory whose cards.get answers `card` (changeable).
+async function standaloneLead({ card = { id: 'card_1', lane: 'building', lead: { id: 'lead_1', state: 'active' } } } = {}) {
   const root = tmp();
   const worktree = join(root, 'clones', 'o', 'r', 'af-x');
   mkdirSync(join(worktree, '.git'), { recursive: true });
@@ -460,43 +501,130 @@ test('relaunch continues the session, and refuses after two relaunches within an
   writeSettings(join(worktree, STATE_FILE), {
     role: 'lead', lead_id: 'lead_1', key: LEAD_KEY, card_id: 'card_1', repo: 'o/r', tmux_session: 'af-x', status: 'building', orchestrator_dir: orchestratorDir,
   });
+  const state = { card, alive: false };
+  const f = await startFakeFactory({ 'cards.get': () => state.card, 'cards.move': (input) => ({ id: input.cardId, lane: input.lane }) });
+  const dataDir = join(root, 'data');
+  mkdirSync(dataDir);
+  writeFileSync(join(dataDir, 'credentials.json'), JSON.stringify({ factoryUrl: f.url, token: PAT }));
   const calls = [];
-  let alive = false;
   const exec = async (cmd, args) => {
     calls.push({ cmd, args });
-    if (args[0] === 'has-session') {
-      if (!alive) throw new Error('no session');
-      return { stdout: '' };
-    }
+    if (args[0] === 'has-session' && !state.alive) throw new Error('no session');
     return { stdout: '' };
   };
-  const t0 = Date.parse('2026-12-13T10:00:00Z');
-
-  const relaunch = (now) => relaunchLead({ worktree, orchestratorDir, pluginRoot: PLUGIN_ROOT, dataDir: join(root, 'data'), exec, home: root, claudeConfigDir: null, now });
-  const first = await relaunch(t0);
-  assert.deepEqual(first, { tmuxSession: 'af-x', relaunched: true, crashedTwice: false });
+  const relaunch = (now, extra = {}) => relaunchLead({ worktree, orchestratorDir, pluginRoot: PLUGIN_ROOT, dataDir, exec, home: root, claudeConfigDir: null, now, ...extra });
   const starts = () => calls.filter((c) => c.args[0] === 'new-session');
-  assert.deepEqual(starts()[0].args, ['new-session', '-d', '-s', 'af-x', '-c', worktree, ...leadEnvArgs(join(root, 'data')), 'claude', '--continue', '--permission-mode', 'auto']);
-  assert.deepEqual(readSettings(join(worktree, STATE_FILE)).data.relaunches, ['2026-12-13T10:00:00.000Z']);
+  return { root, worktree, orchestratorDir, dataDir, f, state, calls, exec, relaunch, starts, configDir: join(root, '.claude') };
+}
 
-  // A session that is still running is left alone.
-  alive = true;
-  assert.deepEqual(await relaunch(t0 + 60_000), { tmuxSession: 'af-x', relaunched: false, crashedTwice: false });
-  assert.equal(starts().length, 1);
-  alive = false;
+test('relaunch continues the conversation with the resume prompt, and refuses after two relaunches within an hour', async () => {
+  const l = await standaloneLead();
+  try {
+    fakeConversation(l.configDir, l.worktree);
+    const t0 = Date.parse('2026-12-13T10:00:00Z');
+    const first = await l.relaunch(t0);
+    assert.deepEqual(first, { tmuxSession: 'af-x', relaunched: true, crashedTwice: false, fresh: false, leadState: 'active' });
+    // The resume prompt is the positional argument of `claude --continue`: no keys are typed.
+    assert.deepEqual(l.starts()[0].args, [
+      'new-session', '-d', '-s', 'af-x', '-c', l.worktree, ...leadEnvArgs(l.dataDir),
+      'claude', ...settingsArg(l.dataDir), '--continue', '--permission-mode', 'auto', 'You were restarted. Run /agent-factory:lead to resume.',
+    ]);
+    assert.equal(l.calls.some((c) => c.args[0] === 'send-keys'), false);
+    assert.deepEqual(readSettings(join(l.worktree, STATE_FILE)).data.relaunches, ['2026-12-13T10:00:00.000Z']);
+    // The launcher-owned settings file is written again when it is missing.
+    assert.equal(statSync(join(l.dataDir, 'leads', 'lead_1.settings.json')).mode & 0o777, 0o600);
 
-  // Second crash within the hour: nothing starts.
-  const second = await relaunch(t0 + 30 * 60_000);
-  assert.deepEqual(second, { tmuxSession: 'af-x', relaunched: false, crashedTwice: true });
-  assert.equal(starts().length, 1);
-  assert.equal(readSettings(join(worktree, STATE_FILE)).data.relaunches.length, 2);
-  // The rest of the lead file is kept.
-  assert.equal(readSettings(join(worktree, STATE_FILE)).data.key, LEAD_KEY);
+    // A session that is still running is left alone.
+    l.state.alive = true;
+    assert.deepEqual(await l.relaunch(t0 + 60_000), { tmuxSession: 'af-x', relaunched: false, crashedTwice: false });
+    assert.equal(l.starts().length, 1);
+    l.state.alive = false;
 
-  // Much later, a relaunch is allowed again.
-  const later = await relaunch(t0 + 3 * 3600_000);
-  assert.equal(later.relaunched, true);
-  assert.equal(starts().length, 2);
+    // Second crash within the hour: nothing starts, and the attempt is not recorded.
+    const second = await l.relaunch(t0 + 30 * 60_000);
+    assert.deepEqual(second, { tmuxSession: 'af-x', relaunched: false, crashedTwice: true, leadState: 'active' });
+    assert.equal(l.starts().length, 1);
+    assert.deepEqual(readSettings(join(l.worktree, STATE_FILE)).data.relaunches, ['2026-12-13T10:00:00.000Z']);
+    // The rest of the lead file is kept.
+    assert.equal(readSettings(join(l.worktree, STATE_FILE)).data.key, LEAD_KEY);
+
+    // A crash, then a recovery: once the hour since the last real relaunch is over, the lead
+    // starts again, even though the orchestrator asked every 30 minutes in between.
+    assert.equal((await l.relaunch(t0 + 59 * 60_000)).crashedTwice, true);
+    const later = await l.relaunch(t0 + 61 * 60_000);
+    assert.equal(later.relaunched, true);
+    assert.equal(l.starts().length, 2);
+  } finally {
+    await l.f.close();
+  }
+});
+
+test('relaunch starts a lead with no conversation afresh, with the first prompt, and that is no crash', async () => {
+  const l = await standaloneLead();
+  try {
+    const t0 = Date.parse('2026-12-13T10:00:00Z');
+    for (const at of [t0, t0 + 10 * 60_000]) {
+      const out = await l.relaunch(at);
+      assert.deepEqual(out, { tmuxSession: 'af-x', relaunched: true, crashedTwice: false, fresh: true, leadState: 'active' });
+    }
+    assert.deepEqual(l.starts().at(-1).args, [
+      'new-session', '-d', '-s', 'af-x', '-c', l.worktree, ...leadEnvArgs(l.dataDir),
+      'claude', ...settingsArg(l.dataDir), '--permission-mode', 'auto', 'You are a factory lead. Run /agent-factory:lead.',
+    ]);
+    assert.equal(readSettings(join(l.worktree, STATE_FILE)).data.relaunches, undefined);
+  } finally {
+    await l.f.close();
+  }
+});
+
+test('relaunch starts only a lead that is its card\'s active lead', async () => {
+  const l = await standaloneLead();
+  try {
+    fakeConversation(l.configDir, l.worktree);
+    const t0 = Date.parse('2026-12-13T10:00:00Z');
+    // Parked: its PR was closed. Not relaunched, however its card's lane reads.
+    l.state.card = { id: 'card_1', lane: 'closed', lead: { id: 'lead_1', state: 'parked' } };
+    assert.deepEqual(await l.relaunch(t0), { tmuxSession: 'af-x', relaunched: false, crashedTwice: false, leadState: 'parked' });
+    // Retired: a person removed it, and the card has another lead now (or none).
+    for (const card of [
+      { id: 'card_1', lane: 'building', lead: { id: 'lead_2', state: 'active' } },
+      { id: 'card_1', lane: 'requested', lead: null },
+      { id: 'card_1', lane: 'merged', lead: { id: 'lead_1', state: 'retired' } },
+    ]) {
+      l.state.card = card;
+      assert.deepEqual(await l.relaunch(t0), { tmuxSession: 'af-x', relaunched: false, crashedTwice: false, leadState: 'retired' });
+    }
+    assert.equal(l.starts().length, 0);
+    assert.equal(readSettings(join(l.worktree, STATE_FILE)).data.relaunches, undefined);
+    // Reopened: the PR came back, the card is building and the lead active again.
+    l.state.card = { id: 'card_1', lane: 'building', lead: { id: 'lead_1', state: 'active' } };
+    assert.equal((await l.relaunch(t0)).relaunched, true);
+    assert.equal(l.starts().length, 1);
+    // Factory asked with the person's token for the lead's card.
+    assert.deepEqual(l.f.calls.filter((c) => c.op === 'cards.get').map((c) => c.input), Array(5).fill({ cardId: 'card_1' }));
+  } finally {
+    await l.f.close();
+  }
+});
+
+test('a relative clones_dir is resolved against the orchestrator folder', async () => {
+  const l = await standaloneLead();
+  try {
+    writeSettings(join(l.orchestratorDir, STATE_FILE), { role: 'orchestrator', clones_dir: '../clones', trust_clones: true });
+    assert.equal((await l.relaunch(Date.now())).relaunched, true);
+    const s = await setup();
+    try {
+      const orcFile = join(s.orchestratorDir, STATE_FILE);
+      const orc = readSettings(orcFile);
+      writeSettings(orcFile, { ...orc.data, clones_dir: 'my-clones' }, orc.body);
+      const { worktree } = await launch(s);
+      assert.equal(worktree, join(s.orchestratorDir, 'my-clones', 'o', 'r', 'af-csv-export'));
+    } finally {
+      await s.f.close();
+    }
+  } finally {
+    await l.f.close();
+  }
 });
 
 test('the CLI exits 1 with a message on bad input', async () => {
@@ -550,7 +678,7 @@ test('the lead session ignores the person\'s git identity and url rewrites', asy
     const { worktree } = await launch(s);
     const start = s.calls.find((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
     const session = sessionEnv(start.args);
-    assert.deepEqual(session.set, { GIT_ASKPASS: '', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GH_CONFIG_DIR: join(s.dataDir, 'gh-empty') });
+    assert.deepEqual(session.set, { GIT_ASKPASS: '', GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GH_CONFIG_DIR: join(s.dataDir, 'gh-empty'), AGENT_FACTORY_LEAD: '1' });
 
     // git as the lead session runs it: the person's HOME, plus the session's env.
     const env = applySessionEnv({ ...process.env, HOME: s.home }, session);
@@ -559,6 +687,11 @@ test('the lead session ignores the person\'s git identity and url rewrites', asy
     leadGit('commit', '-q', '--allow-empty', '-m', 'work');
     assert.equal(leadGit('log', '-1', '--format=%an <%ae>|%cn <%ce>'), 'agent-factory[bot] <agent-factory@users.noreply.github.com>|agent-factory[bot] <agent-factory@users.noreply.github.com>');
     assert.equal(leadGit('ls-remote', '--get-url', 'origin'), 'https://github.com/o/r.git');
+    // A plain `git push` publishes the new branch under its own name (GitHub stood in for by the
+    // bare repo, and no credential needed for a local path).
+    const pushEnv = { ...env, GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: `url.${s.bare}.insteadOf`, GIT_CONFIG_VALUE_0: 'https://github.com/o/r.git', GIT_CONFIG_KEY_1: 'protocol.file.allow', GIT_CONFIG_VALUE_1: 'always' };
+    execFileSync('git', ['push', '-q'], { cwd: worktree, env: pushEnv, stdio: 'ignore' });
+    assert.equal(git(s.bare, 'rev-parse', 'refs/heads/feat/csv-export'), leadGit('rev-parse', 'HEAD'));
     // Without the session's env, the person's rewrite would have applied (the check is live).
     const personEnv = { ...env };
     delete personEnv.GIT_CONFIG_GLOBAL;
@@ -612,6 +745,8 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
     s.sessions.delete(tmuxSession);
     const newRoot = join(s.root, 'plugin-v2');
     const newData = join(s.root, 'data-v2');
+    mkdirSync(newData);
+    writeFileSync(join(newData, 'credentials.json'), readFileSync(join(s.dataDir, 'credentials.json')));
     const out = await relaunchLead({ worktree, orchestratorDir: s.orchestratorDir, pluginRoot: newRoot, dataDir: newData, exec: s.exec, home: s.home, claudeConfigDir: null, now: Date.now() });
     assert.equal(out.relaunched, true);
     const helpers = execFileSync('git', ['config', '--local', '--get-all', 'credential.helper'], { cwd: s.clone, encoding: 'utf8', env: cleanGitEnv() })
@@ -635,7 +770,7 @@ test('relaunch points the clone\'s credential helper at the current plugin root'
 
 const claudeJson = (s) => join(s.home, '.claude.json');
 const tmuxStarted = (s) => s.calls.some((c) => c.cmd === 'tmux' && c.args[0] === 'new-session');
-const TRUST_REASON = (clone) => `trust needed: run claude once in ${clone} and accept, then reply on the card`;
+const TRUST_REASON = (clone) => `trust needed: run \`claude\` once in ${clone}, accept, then /exit`;
 
 test('trust_clones true trusts the clone in ~/.claude.json, keeping every other key and the mode', async () => {
   const s = await setup({ trustClones: true });
@@ -1036,6 +1171,7 @@ test('relaunch never writes through a symlink the lead planted at a temp name of
     symlinkSync(targets[1], `${leadFile}.tmp`);
     symlinkSync(targets[2], `${leadFile}.0.tmp`);
     const cacheBefore = filesUnder(s.cache).map((f) => f.path).sort();
+    fakeConversation(join(s.home, '.claude'), worktree); // so relaunch records itself in the lead file
     const out = await relaunchLead(relaunchArgs(s, worktree));
     assert.equal(out.relaunched, true);
     assert.deepEqual(targets.map((t) => (existsSync(t) ? readFileSync(t, 'utf8') : null)), before);
@@ -1125,48 +1261,22 @@ test('relaunch refuses when the lead swaps its .git for a symlink, before or dur
   }
 });
 
-test('relaunch with nudge types the resume prompt into the restarted session, by its exact name', async () => {
-  const root = tmp();
-  const worktree = join(root, 'clones', 'o', 'r', 'af-x');
-  mkdirSync(join(worktree, '.git'), { recursive: true });
-  writeFileSync(join(worktree, '.git', 'config'), '[core]\n\tbare = false\n');
-  const orchestratorDir = join(root, 'orc');
-  writeSettings(join(orchestratorDir, STATE_FILE), { role: 'orchestrator', clones_dir: join(root, 'clones'), trust_clones: true });
-  mkdirSync(join(orchestratorDir, '.claude', 'agent-factory'), { recursive: true });
-  writeFileSync(join(orchestratorDir, '.claude', 'agent-factory', 'leads.json'), JSON.stringify([worktree]));
-  writeSettings(join(worktree, STATE_FILE), {
-    role: 'lead', lead_id: 'lead_1', key: LEAD_KEY, card_id: 'card_1', repo: 'o/r', tmux_session: 'af-x', status: 'building', orchestrator_dir: orchestratorDir,
-  });
-  const calls = [];
-  const exec = async (cmd, args) => {
-    calls.push({ cmd, args });
-    if (args[0] === 'has-session') throw new Error('no session');
-    return { stdout: '' };
-  };
-  const relaunch = (nudge, now) => relaunchLead({ worktree, orchestratorDir, pluginRoot: PLUGIN_ROOT, dataDir: join(root, 'data'), exec, home: root, claudeConfigDir: null, now, nudge });
-  const t0 = Date.parse('2026-12-13T10:00:00Z');
-  assert.equal((await relaunch(true, t0)).relaunched, true);
-  const after = calls.slice(calls.findIndex((c) => c.args[0] === 'new-session') + 1).map((c) => c.args);
-  assert.deepEqual(after, [
-    ['send-keys', '-t', '=af-x:', '-l', 'You were restarted. Run /agent-factory:lead to resume.'],
-    ['send-keys', '-t', '=af-x:', 'Enter'],
-  ]);
-  // Without nudge, nothing is typed.
-  calls.length = 0;
-  assert.equal((await relaunch(false, t0 + 3 * 3600_000)).relaunched, true);
-  assert.equal(calls.some((c) => c.args[0] === 'send-keys'), false);
-});
-
-test('the CLI takes --relaunch --nudge', async () => {
+test('the CLI takes --relaunch, and --data-dir instead of CLAUDE_PLUGIN_DATA', async () => {
   const script = join(PLUGIN_ROOT, 'scripts', 'launch-lead.mjs');
   const root = tmp();
-  // No orchestrator here: the CLI parsed the flags and reached the relaunch, which refuses.
-  const r = await run(process.execPath, [script, '--relaunch', '--nudge', join(root, 'orc'), join(root, 'lead')], {
-    cwd: root, env: { ...process.env, CLAUDE_PLUGIN_DATA: join(root, 'data') },
-  });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /No orchestrator/);
-  assert.doesNotMatch(r.stderr, /usage/);
+  const env = { ...process.env };
+  delete env.CLAUDE_PLUGIN_DATA;
+  // No orchestrator here: the CLI parsed the arguments and reached the relaunch or launch, which refuses.
+  for (const args of [
+    ['--relaunch', join(root, 'orc'), join(root, 'lead')],
+    ['--data-dir', join(root, 'data'), '--relaunch', join(root, 'orc'), join(root, 'lead')],
+    ['--data-dir', join(root, 'data'), join(root, 'orc'), 'card_1', 'csv-export'],
+  ]) {
+    const r = await run(process.execPath, [script, ...args], { cwd: root, env: { ...env, CLAUDE_PLUGIN_DATA: args[0] === '--data-dir' ? '' : join(root, 'data') } });
+    assert.equal(r.status, 1);
+    assert.match(r.stderr, /No orchestrator/);
+    assert.doesNotMatch(r.stderr, /usage/);
+  }
 });
 
 test('git tracing variables never reach the launcher\'s git or the lead session', async () => {
