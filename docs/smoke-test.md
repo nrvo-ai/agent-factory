@@ -550,8 +550,9 @@ the way and the lead gone after the merge.
 1. **A private org member's request was held** (Factory). GitHub reports a member whose
    membership is private as `CONTRIBUTOR` on a public repo. Factory trusts only `OWNER`, `MEMBER`
    and `COLLABORATOR`, so it held the person's own `@agent` issue, and the orchestrator never saw
-   it. Approving it on Held, or making the membership public, unblocks it. The fix belongs in
-   Factory: check the sender's org membership (the App has Members: read) before holding.
+   it. Approving it on Held, or making the membership public, unblocks it. Fixed in Factory
+   (nrvo `feat/factory-app` 2cdda90): the worker asks GitHub whether such a sender is an org
+   member (the App has Members: read) before holding.
 2. **Leads committed as an unrelated GitHub account** (plugin). The fixed author
    `agent-factory[bot] <agent-factory@users.noreply.github.com>` is linked by GitHub to the
    organization `agent-factory`, which has nothing to do with the factory. Fixed in 17b92fa: the
