@@ -180,3 +180,12 @@ test('follow-ups check also covers pr create through gh-factory', () => {
   assert.match(bad.stderr, /do it later/);
   assert.equal(hook(followUps, viaWrapper('## Follow-ups\n- #123 do it later')).status, 0);
 });
+
+test('stop gate leaves a resumed lead running once its status is reset from parked', () => {
+  // A reopened PR: the lead set status back to building from the card's lane, nothing unreviewed.
+  const dir = leadRepo('status: building\ntmux_session: af-x\n');
+  const t = fakeTmuxPath('af-x');
+  const r = hookWithEnv(stopGate, { cwd: dir }, t.env);
+  assert.equal(r.stdout, '');
+  assert.deepEqual(logLines(t.log), []);
+});

@@ -205,3 +205,28 @@ test('stop clears each stopped lead\'s relaunch history, so resuming is not coun
   // A lead that wasn't running keeps its history: it did crash.
   assert.deepEqual(state(s.dirs[1]).relaunches, history);
 });
+
+test('stop leaves done and parked leads alone, and goes on past a lead it cannot stop', async () => {
+  const s = setup([
+    { feature: 'shipped', cardId: 'card_1', status: 'done' },
+    { feature: 'parked', cardId: 'card_2', status: 'parked' },
+    { feature: 'stuck', cardId: 'card_3' },
+    { feature: 'fine', cardId: 'card_4' },
+  ]);
+  const alive = new Set(['af-shipped', 'af-parked', 'af-stuck', 'af-fine']);
+  const calls = [];
+  const exec = async (cmd, args) => {
+    calls.push(args);
+    if (args[0] === 'has-session' && !alive.has(args[2].replace(/^=/, ''))) throw new Error('no session');
+    if (args[0] === 'send-keys' && args[2] === '=af-stuck:') throw new Error('tmux: pane is dead');
+    return { stdout: '' };
+  };
+  const out = await stopLeads({ orchestratorDir: s.orchestratorDir, exec, now: NOW });
+  assert.equal(out.stopped, 1);
+  assert.deepEqual(out.failed, [{ feature: 'stuck', error: 'tmux: pane is dead' }]);
+  const state = (dir) => readSettings(join(dir, STATE_FILE)).data;
+  assert.equal(state(s.dirs[0]).status, 'done');
+  assert.equal(state(s.dirs[1]).status, 'parked');
+  assert.equal(state(s.dirs[3]).status, 'stopping');
+  assert.ok(calls.every((a) => a[0] !== 'send-keys' || !['=af-shipped:', '=af-parked:'].includes(a[2])));
+});

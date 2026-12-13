@@ -1,6 +1,7 @@
 // The launcher: turns a claimed card into a running lead in its own clone and tmux session.
 //   node launch-lead.mjs <orchestratorDir> <cardId> <feature>   (reads CLAUDE_PLUGIN_DATA)
-//   node launch-lead.mjs --relaunch <orchestratorDir> <leadDir>   (reads CLAUDE_PLUGIN_DATA)
+//   node launch-lead.mjs --relaunch [--nudge] <orchestratorDir> <leadDir>   (reads CLAUDE_PLUGIN_DATA;
+//     --nudge types a resume prompt into the restarted session)
 // Prints the result as JSON on stdout (never a key). Exits 1 with a message on failure.
 //
 // Layout, all under clones_dir (the factory's own, never the person's clones):
@@ -33,6 +34,7 @@ const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const validRepo = (repo) => typeof repo === 'string' && REPO.test(repo) && !repo.split('/').some((p) => p === '.' || p === '..' || /\.git$/i.test(p));
 const DEFAULT_CLONES_DIR = '~/.agent-factory/repos';
 const FIRST_PROMPT = 'You are a factory lead. Run /agent-factory:lead.';
+const RESUME_PROMPT = 'You were restarted. Run /agent-factory:lead to resume.';
 const MAX_REGISTER_TRIES = 5;
 const HOUR_MS = 3600_000;
 const KEEP_RELAUNCHES = 10;
@@ -464,7 +466,7 @@ export async function launchLead({ orchestratorDir, cardId, feature, pluginRoot,
 // <clones_dir>/<owner>/<repo>/<tmux_session>. `worktree` is the lead's folder.
 export async function relaunchLead({
   worktree, orchestratorDir, pluginRoot, dataDir, exec = defaultExec, rpcImpl = rpc, home = homedir(),
-  claudeConfigDir = process.env.CLAUDE_CONFIG_DIR, now = Date.now(),
+  claudeConfigDir = process.env.CLAUDE_CONFIG_DIR, now = Date.now(), nudge = false,
 }) {
   if (!orchestratorDir || !isAbsolute(orchestratorDir)) throw fail('The orchestrator folder must be an absolute path');
   if (!dataDir || !isAbsolute(dataDir)) throw fail('The plugin data folder must be an absolute path (CLAUDE_PLUGIN_DATA)');
@@ -515,17 +517,27 @@ export async function relaunchLead({
   await rewriteLeadHelper(exec, worktree, pluginRoot, dataDir);
   const env = leadEnv({ claudeConfigDir, ghConfigDir: emptyGhConfigDir(dataDir) });
   await exec('tmux', ['new-session', '-d', '-s', tmuxSession, '-c', worktree, ...env, 'claude', '--continue', '--permission-mode', 'auto'], {});
+  // `claude --continue` starts with no prompt, so the lead would sit idle until a message came.
+  // The pane's terminal holds the typed text until Claude Code reads its input.
+  if (nudge) {
+    await exec('tmux', ['send-keys', '-t', `=${tmuxSession}:`, '-l', RESUME_PROMPT], {});
+    await exec('tmux', ['send-keys', '-t', `=${tmuxSession}:`, 'Enter'], {});
+  }
   return { tmuxSession, relaunched: true, crashedTwice: false };
 }
 
 async function main(argv) {
   const pluginRoot = dirname(dirname(fileURLToPath(import.meta.url)));
   const dataDir = process.env.CLAUDE_PLUGIN_DATA;
-  if (argv[0] === '--relaunch' && argv.length === 3) {
-    return relaunchLead({ orchestratorDir: resolve(argv[1]), worktree: resolve(argv[2]), pluginRoot, dataDir });
+  if (argv[0] === '--relaunch') {
+    const nudge = argv[1] === '--nudge';
+    const rest = argv.slice(nudge ? 2 : 1);
+    if (rest.length === 2 && !rest.some((a) => a.startsWith('-'))) {
+      return relaunchLead({ orchestratorDir: resolve(rest[0]), worktree: resolve(rest[1]), pluginRoot, dataDir, nudge });
+    }
   }
   if (argv.length !== 3 || argv[0].startsWith('-')) {
-    throw fail('usage: launch-lead.mjs <orchestratorDir> <cardId> <feature> | --relaunch <orchestratorDir> <worktree>');
+    throw fail('usage: launch-lead.mjs <orchestratorDir> <cardId> <feature> | --relaunch [--nudge] <orchestratorDir> <worktree>');
   }
   const [orchestratorDir, cardId, feature] = argv;
   return launchLead({ orchestratorDir: resolve(orchestratorDir), cardId, feature, pluginRoot, dataDir });

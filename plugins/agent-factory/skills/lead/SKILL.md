@@ -86,13 +86,16 @@ A reply on the PR wakes you. When you can go on, move the card back
 
 Read `STATE`.
 
-- `status: planning` and no `pr_number`, and the card is not an adopted PR: a fresh start. Do the
-  steps from 1.
-- Otherwise you are resuming (a relaunch, or a restart after `/agent-factory:stop`): call
-  `cards_get`, read the PR, `git log` and `git status`, and pick up where `status` says. If
-  `status` is `stopping` or `stopped`, set it from the card's lane first (`building` → `building`,
-  `in_review` → `in_review`, `blocked` → `blocked`). Then call `inbox_wait { agent: ME }` and handle
-  what is waiting.
+1. **Reset a finished status.** If `status` is `stopping`, `stopped` or `parked`, call `cards_get`
+   and set `status` from the card's lane at once: `building` → `building`, `in_review` →
+   `in_review`, `blocked` → `blocked`. (Left at `stopped` or `parked`, your session would close at
+   the end of this turn.) If the lane is `merged` or `closed`, set `status: done` or `parked` and
+   end your turn instead.
+2. **Fresh start:** `status: planning` and no `WORK/plan.md` yet (an adopted PR included, which
+   already has `pr_number`). Do the steps from 1; step 3 skips itself when `pr_number` is set.
+3. **Otherwise you are resuming** (a relaunch, a reopened PR, or a restart after
+   `/agent-factory:stop`): call `cards_get`, read the PR, `git log` and `git status`, and pick up
+   where `status` says. Then call `inbox_wait { agent: ME }` and handle what is waiting.
 
 ## Steps
 
@@ -260,7 +263,8 @@ Monitor events arrive as `Monitor event: <line> · Factory inbox`. Read `STATE` 
   orchestrator removes your folder.
 - **`closed`**: ack it and comment nothing. Factory parks you; the monitor then says
   `factory: lead parked`.
-- **`reopened`**: ack it, read the PR again, and carry on from `status`.
+- **`reopened`**: ack it. If `status` is `parked` (or `stopping`, `stopped`), set it from the card's
+  lane first, as in "Starting or resuming". Read the PR again, and carry on from `status`.
 - **`stop`**: Factory retired you (a person removed you from the board). Ack it, then do the stop
   steps.
 

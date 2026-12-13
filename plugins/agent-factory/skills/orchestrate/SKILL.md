@@ -41,7 +41,8 @@ shell state does not carry over between Bash calls.
 The plugin's commands, exactly:
 
 - Launch a lead: `CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/scripts/launch-lead.mjs" <ORC> <cardId> <feature>`
-- Relaunch a lead: `CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/scripts/launch-lead.mjs" --relaunch <ORC> <leadDir>`
+- Relaunch a lead: `CLAUDE_PLUGIN_DATA="${CLAUDE_PLUGIN_DATA}" node "${CLAUDE_PLUGIN_ROOT}/scripts/launch-lead.mjs" --relaunch --nudge <ORC> <leadDir>`
+  (`--nudge` types a resume prompt into the restarted session)
 - List leads: `node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" <ORC> "${CLAUDE_PLUGIN_DATA}"` (add
   `--prune` during reconcile). One line per lead:
   `<feature>  <lane>  tmux:<alive|gone>  seen:<age>  <leadDir>`, or `No leads.`
@@ -209,9 +210,8 @@ At setup and on every `factory: reconcile tick`.
 3. **Relaunch crashed leads.** For each line with `tmux:gone` whose lane is `starting`,
    `building`, `in_review` or `blocked`, run the relaunch command with its `<leadDir>`. It prints
    `{ "tmuxSession", "relaunched", "crashedTwice" }`.
-   - `relaunched: true`: the lead's session continues its last conversation. Nudge it so it picks
-     up its work: `tmux send-keys -t <tmuxSession>: -l 'You were restarted. Run /agent-factory:lead to resume.'`,
-     then `tmux send-keys -t <tmuxSession>: Enter`.
+   - `relaunched: true`: the lead's session continues its last conversation; `--nudge` already
+     told it to run /agent-factory:lead to resume. Nothing more to do.
    - `crashedTwice: true` (two relaunches within an hour): start nothing. (Leads stopped by
      `/agent-factory:stop` had their relaunch history cleared, so resuming them never counts.) Unless the lane is
      already `blocked`, `cards_move { agent: ME, cardId, lane: "blocked", reason: "lead crashed twice; see <host>:<leadDir>" }`,

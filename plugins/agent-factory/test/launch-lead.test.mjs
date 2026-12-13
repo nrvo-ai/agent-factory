@@ -1123,3 +1123,47 @@ test('relaunch refuses when the lead swaps its .git for a symlink, before or dur
     }
   }
 });
+
+test('relaunch with nudge types the resume prompt into the restarted session, by its exact name', async () => {
+  const root = tmp();
+  const worktree = join(root, 'clones', 'o', 'r', 'af-x');
+  mkdirSync(join(worktree, '.git'), { recursive: true });
+  writeFileSync(join(worktree, '.git', 'config'), '[core]\n\tbare = false\n');
+  const orchestratorDir = join(root, 'orc');
+  writeSettings(join(orchestratorDir, STATE_FILE), { role: 'orchestrator', clones_dir: join(root, 'clones'), trust_clones: true });
+  mkdirSync(join(orchestratorDir, '.claude', 'agent-factory'), { recursive: true });
+  writeFileSync(join(orchestratorDir, '.claude', 'agent-factory', 'leads.json'), JSON.stringify([worktree]));
+  writeSettings(join(worktree, STATE_FILE), {
+    role: 'lead', lead_id: 'lead_1', key: LEAD_KEY, card_id: 'card_1', repo: 'o/r', tmux_session: 'af-x', status: 'building', orchestrator_dir: orchestratorDir,
+  });
+  const calls = [];
+  const exec = async (cmd, args) => {
+    calls.push({ cmd, args });
+    if (args[0] === 'has-session') throw new Error('no session');
+    return { stdout: '' };
+  };
+  const relaunch = (nudge, now) => relaunchLead({ worktree, orchestratorDir, pluginRoot: PLUGIN_ROOT, dataDir: join(root, 'data'), exec, home: root, claudeConfigDir: null, now, nudge });
+  const t0 = Date.parse('2026-12-13T10:00:00Z');
+  assert.equal((await relaunch(true, t0)).relaunched, true);
+  const after = calls.slice(calls.findIndex((c) => c.args[0] === 'new-session') + 1).map((c) => c.args);
+  assert.deepEqual(after, [
+    ['send-keys', '-t', '=af-x:', '-l', 'You were restarted. Run /agent-factory:lead to resume.'],
+    ['send-keys', '-t', '=af-x:', 'Enter'],
+  ]);
+  // Without nudge, nothing is typed.
+  calls.length = 0;
+  assert.equal((await relaunch(false, t0 + 3 * 3600_000)).relaunched, true);
+  assert.equal(calls.some((c) => c.args[0] === 'send-keys'), false);
+});
+
+test('the CLI takes --relaunch --nudge', async () => {
+  const script = join(PLUGIN_ROOT, 'scripts', 'launch-lead.mjs');
+  const root = tmp();
+  // No orchestrator here: the CLI parsed the flags and reached the relaunch, which refuses.
+  const r = await run(process.execPath, [script, '--relaunch', '--nudge', join(root, 'orc'), join(root, 'lead')], {
+    cwd: root, env: { ...process.env, CLAUDE_PLUGIN_DATA: join(root, 'data') },
+  });
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /No orchestrator/);
+  assert.doesNotMatch(r.stderr, /usage/);
+});
