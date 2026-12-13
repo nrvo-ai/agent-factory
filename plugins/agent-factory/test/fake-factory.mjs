@@ -1,0 +1,59 @@
+// A fake Factory HTTP server for tests: POST /api/rpc/<op> with the real reply envelope.
+import { createServer } from 'node:http';
+
+const STATUS_BY_CODE = {
+  bad_request: 400,
+  unauthenticated: 401,
+  forbidden: 403,
+  not_found: 404,
+  conflict: 409,
+  unavailable: 503,
+};
+
+export async function startFakeFactory(handlers = {}) {
+  const table = { ...handlers };
+  const calls = [];
+  const server = createServer(async (req, res) => {
+    const send = (status, body) => {
+      res.writeHead(status, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(body));
+    };
+    const m = /^\/api\/rpc\/([^/?]+)/.exec(req.url ?? '');
+    if (req.method !== 'POST' || !m) return send(404, { ok: false, error: { code: 'not_found', message: 'no route' } });
+    const op = decodeURIComponent(m[1]);
+    let raw = '';
+    for await (const chunk of req) raw += chunk;
+    let input = {};
+    try {
+      input = raw ? JSON.parse(raw) : {};
+    } catch {
+      return send(400, { ok: false, error: { code: 'bad_request', message: 'bad json' } });
+    }
+    calls.push({ op, input, auth: req.headers.authorization });
+    const handler = table[op];
+    if (!handler) return send(404, { ok: false, error: { code: 'not_found', message: `unknown op ${op}` } });
+    try {
+      const out = await handler(input);
+      if (out && typeof out === 'object' && out.error) {
+        const { code, message } = out.error;
+        return send(out.status ?? STATUS_BY_CODE[code] ?? 500, { ok: false, error: { code, message } });
+      }
+      send(200, { ok: true, data: out });
+    } catch (e) {
+      send(500, { ok: false, error: { code: 'unavailable', message: String(e?.message ?? e) } });
+    }
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  return {
+    url,
+    calls,
+    setHandler(op, fn) {
+      table[op] = fn;
+    },
+    close() {
+      server.closeAllConnections?.();
+      return new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
