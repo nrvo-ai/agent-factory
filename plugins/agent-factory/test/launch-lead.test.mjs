@@ -542,7 +542,9 @@ test('relaunch continues the conversation with the resume prompt, and refuses af
 
     // Second crash within the hour: nothing starts, and the attempt is not recorded.
     const second = await l.relaunch(t0 + 30 * 60_000);
-    assert.deepEqual(second, { tmuxSession: 'af-x', relaunched: false, crashedTwice: true, leadState: 'active' });
+    // The card's id and lane come with it, so the orchestrator can block the card without reading
+    // the lead's file (which holds the lead's key).
+    assert.deepEqual(second, { tmuxSession: 'af-x', relaunched: false, crashedTwice: true, leadState: 'active', cardId: 'card_1', lane: 'building' });
     assert.equal(l.starts().length, 1);
     assert.deepEqual(readSettings(join(l.worktree, STATE_FILE)).data.relaunches, ['2026-12-13T10:00:00.000Z']);
     // The rest of the lead file is kept.

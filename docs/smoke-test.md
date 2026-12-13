@@ -347,7 +347,11 @@ lead by hand) were not run.
      including `key: fak_…`, in the orchestrator's pane. It is also in the session transcript
      under `~/.claude/projects/`.
    - The skill's rule "keys stay out of … a reply" is met, but the key is on screen.
-   - Writing the key with a script instead of the Write tool would avoid this.
+   - Fixed after this run (nrvo-ai/agent-factory#11): `orchestrator-register.mjs` registers and
+     writes the state file, `orchestrator-state.mjs` shows and changes its settings without the
+     key, and `orc-call.mjs` makes the orchestrator's keyed calls (`cards_claim`, `cards_move`,
+     `inbox_wait`, `inbox_ack`). The skill no longer reads or writes the file, so the key is in no
+     tool call. A lead's key still shows in its own transcript (README, "Security model").
 5. **The allow-rules question didn't show the exact rules.** Step 7 of the skill says to show
    them. The question summarized them in a sentence, and the rules were shown only as the Write
    tool's preview after the answer.

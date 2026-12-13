@@ -12,6 +12,8 @@ and its "Changes during the build" section.
   - the `factory-inbox` monitor (`inbox-monitor.mjs`)
   - the launcher (`launch-lead.mjs`)
   - `status.mjs`, `stop.mjs`
+  - the orchestrator's key-keeping scripts: `orchestrator-register.mjs`, `orchestrator-state.mjs`
+    and `orc-call.mjs` (the orchestrate skill never reads or writes its state file itself)
   - the hooks: `write-credentials.mjs` (SessionStart), `check-follow-ups.mjs` (PreToolUse) and
     `lead-stop-gate.mjs` (Stop)
   - `git-credential-factory` and `gh-factory`

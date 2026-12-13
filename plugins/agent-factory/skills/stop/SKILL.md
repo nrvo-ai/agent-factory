@@ -5,9 +5,11 @@ description: Stops every agent factory lead running on this machine - each one c
 
 # Stop the factory's leads
 
-1. Find the orchestrator's folder `ORC`: this session's working folder (`pwd`) when its
-   `.claude/agent-factory.local.md` has `role: orchestrator`. Otherwise ask the person for the
-   folder where they ran `/agent-factory:orchestrate`. Never read or print the `key` in that file.
+1. Find the orchestrator's folder `ORC`: this session's working folder (`pwd`) when
+   `node "${CLAUDE_PLUGIN_ROOT}/scripts/orchestrator-state.mjs" <that folder>` prints
+   `"role":"orchestrator"`. Otherwise ask the person for the folder where they ran
+   `/agent-factory:orchestrate`. Never open `.claude/agent-factory.local.md` itself: it holds the
+   orchestrator's key, and the script prints everything but the key.
 2. Run:
 
    ```bash
