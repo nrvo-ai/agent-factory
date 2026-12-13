@@ -2,7 +2,8 @@
 
 This is the end-to-end check run by hand. Part 1 runs on one machine against a dev Factory with
 no GitHub App. It was run on 2026-12-13, and its results are below. Part 2 is the full GitHub
-path. It needs a dev GitHub App and a scratch repo, and is still to run.
+path. It needs a dev GitHub App and a scratch repo. Its main path (steps 1 to 6, 8 and 9 below) was
+run on 2026-12-13, and its results follow its steps.
 
 Never use your real Claude Code setup for this. Run `claude` only in a scratch folder, with
 `--plugin-dir` and a scratch `--settings` file, and stop everything you start.
@@ -156,7 +157,7 @@ Fixed since (final review wave): a relaunch in a folder with no conversation sta
 the first prompt and doesn't count as a crash, and the monitor picks up a new state file without
 a restart.
 
-## Part 2: the full GitHub path (manual, still to run)
+## Part 2: the full GitHub path
 
 This needs a dev GitHub App registered as in nrvo's `apps/factory/docs/factory.md`, including
 Organization permission Members: read, and a webhook relay (smee) to the API. It also needs a
@@ -207,3 +208,182 @@ approving review.
 12. Stop everything. Delete the scratch repo's branches, the plugin data folder and
     `~/.agent-factory/repos/<owner>/<repo>*`, and remove the trust entries the launcher added to
     `~/.claude.json`.
+
+### Results (2026-12-13, Claude Code 2.1.346, Sonnet 5.5)
+
+**Result: PASS for the main path**, from an `@agent` issue to a merged PR with its lead cleaned
+up. It took 5 minutes 14 seconds from the issue to the lead's exit, and nothing needed a person
+apart from the review and the merge. The lead hit one plugin bug and found its own way round it
+(finding 1). Steps 7 (outsider comment), 10 (`/agent-factory:stop` mid-flight) and 11 (killing a
+lead by hand) were not run.
+
+#### Setup used
+
+- **Factory**: nrvo `feat/factory-app` at f63e23f, on Postgres `factory_dev`. Four lines were
+  added to `.env.factory`: `FACTORY_DATABASE_URL`, `FACTORY_PUBLIC_URL=http://localhost:5184`,
+  `FACTORY_REQUIRE_APPROVAL=0` and `DEV_LOGIN=1`. Running: the API (`npm run dev`, :8791), the
+  worker, the web app (:5184) and `npx smee-client` forwarding to `:8791/hooks/github`.
+  `/healthz` answered ok, and `/api/capabilities` answered `github: true`,
+  `appSlug: factory-dev-kwcantrell`.
+- **App and repo**: the dev App `factory-dev-kwcantrell`, private, with OAuth during install. The
+  scratch repo `kwcantrell/factory-smoke` is public. `main` is protected: a PR with 1 approving
+  review, admins not enforced, no force-push.
+- **Account**: the dev login `smoke2@example.com`, whose team is its personal team. A personal
+  access token came from `tokens.create`.
+- **Install**: the person did it in their own browser, signed in to the dev board as the same
+  dev-login email: Setup → Install the GitHub App → their account → Only select repositories →
+  factory-smoke → Install & Authorize. Then `installations.list` showed installation 192261899
+  claimed by the team, and `repos.list` showed `kwcantrell/factory-smoke`. The redirect carried
+  Factory's `state`, and smee forwarded the deliveries with `202`.
+- **The plugin was installed at user scope; `--plugin-dir` was not used.** The launcher starts
+  each lead as `claude --settings <file> --permission-mode auto <prompt>`. A `--plugin-dir` given
+  to the orchestrator doesn't reach the leads, so a lead started that way would have no monitor,
+  no lead skill and no hooks. So, for the run only:
+  - `claude plugin marketplace add <this worktree>`, then
+    `claude plugin install agent-factory@agent-factory --scope user`.
+  - `claude plugin configure agent-factory@agent-factory --values-stdin` set `factory_url` and
+    `factory_token`. The token was piped in, so it never went on a command line.
+  - Both the orchestrator and the leads then share the data folder
+    `~/.claude/plugins/data/agent-factory-agent-factory`.
+
+  All of this was undone afterwards. The "use `--plugin-dir`" advice at the top of this page
+  applies to Part 1 only.
+- **Model**: the person's default model is opus.
+  - The orchestrator ran in its own tmux server (`tmux -L afsmoke2`), started with a clean
+    environment plus `ANTHROPIC_MODEL=sonnet`, and with `claude --model sonnet`.
+  - The launcher's `tmux new-session` connects to the server named in `$TMUX`, so the leads
+    started on that same server and inherited `ANTHROPIC_MODEL`. Every session and every subagent
+    ran `claude-sonnet-5-5`.
+  - The plugin's own agents pin `model: sonnet` anyway.
+- **Orchestrator setup**: in a scratch git repo, `/agent-factory:orchestrate` with
+  `clones_dir: <scratch>/clones`. The answer to the trust question was Yes, and the allow rules
+  were added. Registration and the reconcile took about 1m45s. The monitor heartbeated:
+  `last_seen_at` was updated.
+
+#### Timeline
+
+| Time (UTC) | Event |
+|---|---|
+| 03:52:15 | `gh issue create` as kwcantrell: "Add a Contributing section to the README", body `@agent please …` |
+| 03:52:19 | Webhook processed: card created in Requested, `new_request` message to the orchestrator |
+| 03:52:28 | Orchestrator woken by its monitor, `cards_claim`, launcher: bare cache `<clones>/kwcantrell/factory-smoke.git`, clone `…/factory-smoke/af-add-a-contributing-section-to-the-readme`, `leads.register` |
+| 03:52:29 | tmux `af-add-a-contributing-section-to-the-readme` up; lead on Sonnet 5.5, auto mode, `1 monitor`; orchestrator acks (03:52:31) |
+| 03:53:06 | Draft PR #2 opened by `app/factory-dev-kwcantrell`, label `lead:add-a-contributing-section-to-the-readme`; card → Building |
+| 03:53:22 | Plan review (agent-factory:plan-reviewer) clean; plan put in the PR body |
+| 03:54:44 | Build (a general-purpose task agent) committed and pushed by the lead |
+| 03:55:35 | End review (agent-factory:code-reviewer) clean |
+| 03:55:47 | Feature report in the PR body; card → In review |
+| 03:56:18 | kwcantrell comments "Please make it one sentence shorter." |
+| 03:56:32 | Lead pushes `fca9cf0` (one sentence) and replies on the PR; acks the message with the reply URL (03:56:36). 14 s from comment to reply |
+| 03:56:59 | kwcantrell: `gh pr ready`, `gh pr review --approve`, `gh pr merge --squash` (merged 03:57:04) |
+| 03:57:07 | Card → Merged; `merged` message to the lead |
+| 03:57:24 | Lead acks, `leads_deregister` (lead `retired`), `status: done` |
+| ≤03:57:29 | Lead's tmux session gone (stop hook at `done`) |
+
+#### Checks
+
+- **Isolation (step 5)**: Pass.
+  - The lead's `.claude/settings.local.json` has the sandbox (allowed domains: github.com,
+    api.github.com, `*.githubusercontent.com`, registry.npmjs.org, localhost), the deny rules and
+    `denyRead`.
+  - `.git/config` has `credential.helper=` and then only the factory helper.
+  - `git log` shows `agent-factory[bot] <agent-factory@users.noreply.github.com>` as author and
+    committer.
+  - The lead's writes to `.claude/agent-factory.local.md` and `.git/agent-factory/*`, and its
+    `git push` without `-u`, all worked in auto mode with no prompt.
+  - No permission prompt ever stalled the lead.
+- **Review loop (step 6)**: Pass. `comment` message `answered`, with `reply_url` set.
+- **Merge guard (step 8)**: Pass. Run from the lead's folder (no token is fetched for these):
+  - `gh-factory … -- pr merge 2 …` was refused: `gh-factory: refused: gh pr merge is for a
+    person, never a lead`, exit 2.
+  - `… -- api -X PUT repos/…/pulls/2/merge` was refused: `refused: gh api calls to a merge
+    endpoint are for a person, never a lead`, exit 2.
+  - `… -- pr ready 2` was refused, exit 2.
+  - On GitHub, the PR was `isDraft: true`, `mergeStateStatus: BLOCKED`,
+    `reviewDecision: REVIEW_REQUIRED` until kwcantrell marked it ready and approved it. Branch
+    protection has no bypass list.
+  - A real merge attempt with the App's token was not made.
+- **Merge (step 9)**: Pass. The lead deregistered, set `done` and its session closed.
+  - The orchestrator was not woken, so the lead's folder and its `leads.json` entry stayed.
+    `node scripts/status.mjs <orc> <data> --prune` removed them: `pruned
+    add-a-contributing-section-to-the-readme (merged)`, after which `leads.json` was `[]`.
+
+#### Findings
+
+1. **`gh-factory` and the credential helper can't reach a Factory on `localhost` from inside the
+   lead's sandbox.**
+   - The lead's first `gh-factory` call failed with
+     `gh-factory: cannot get a GitHub token (unavailable)`, exit 1.
+   - Cause: the sandbox sets `HTTPS_PROXY=http://…@127.0.0.1:3128` and
+     `NO_PROXY=localhost,127.0.0.1,::1,…`, so Node's `--use-env-proxy` goes straight to
+     `localhost:5184`, which the sandbox's network blocks.
+   - The lead diagnosed it itself. From then on it prefixed every `gh-factory` call and
+     `git push` with `NO_PROXY= no_proxy=`, so they went through the proxy, which allows
+     `localhost`. It also filed the problem as a follow-up in its PR report.
+   - The initial `git ls-remote` worked only because the repo is public.
+   - This affects dev and any Factory URL on a host in `NO_PROXY` (localhost, private ranges). A
+     public Factory URL is not affected.
+   - Fix idea: the helpers drop the sandbox's `NO_PROXY` for the Factory call, or use the proxy
+     explicitly when `HTTPS_PROXY` is set.
+2. **The stop gate fired while the build task agent was still running.**
+   - The message was `Commits after the end review: run the end review, or move the card to
+     blocked …`. The only commit after BASE was the lead's empty "start" commit, and
+     `end_reviewed` wasn't set yet.
+   - The lead avoided ending its turn by long-polling `inbox_wait` (55 s, then 45 s) until the
+     task finished. The lead file ended with `gate_blocks: 1`.
+   - It cost no tokens, but a longer build would have spent several turns this way, and it was a
+     near miss for the "refused twice, then blocked" rule. The gate should probably not count the
+     empty start commit, or should ignore turns ended while a background task runs.
+3. **A merged lead's folder is not pruned on its own.** `reconcileNeeded` wakes the orchestrator
+   only for a lead that is down, a waiting request or a stranded card. A merged and retired lead
+   matches none of these, so the folder and its `leads.json` entry stay until the orchestrator is
+   woken for something else. The README says the reconcile removes merged leads' folders, which is
+   only true when a reconcile runs. `<plugin data>/leads/<leadId>.settings.json` also stays after
+   `--prune`.
+4. **The orchestrator's key shows in its terminal and transcript.**
+   - The Write tool's preview of `.claude/agent-factory.local.md` printed the whole file,
+     including `key: fak_…`, in the orchestrator's pane. It is also in the session transcript
+     under `~/.claude/projects/`.
+   - The skill's rule "keys stay out of … a reply" is met, but the key is on screen.
+   - Writing the key with a script instead of the Write tool would avoid this.
+5. **The allow-rules question didn't show the exact rules.** Step 7 of the skill says to show
+   them. The question summarized them in a sentence, and the rules were shown only as the Write
+   tool's preview after the answer.
+6. **A stale reply to the approval.** On the `review` message (approve), the lead replied: "The PR
+   is still a draft; marking it ready and merging are yours to do". By then kwcantrell had already
+   marked it ready, 5 s before. Harmless, but the lead should check `isDraft` before saying so.
+7. **Small things.**
+   - The issue itself got no `lead:` label; only the PR did.
+   - Commits are authored `agent-factory[bot] <agent-factory@users.noreply.github.com>`, which
+     GitHub doesn't link to the App's bot account. The PR's commit authors show as an unlinked name
+     plus the `Co-Authored-By` Claude.
+   - The leads' status line shows `gh auth login for PR status` (the empty `GH_CONFIG_DIR`).
+   - The leads' status line also shows a sandbox notice about SSH and GnuPG credentials.
+
+#### Done by hand
+
+- The App install and claim, in the person's browser (by design).
+- Marking the draft PR ready, approving and merging, as kwcantrell (by design).
+- `status.mjs --prune` for the merged lead (finding 3).
+- The user-scope plugin install and options, and the tmux server with `ANTHROPIC_MODEL`
+  (see Setup used).
+
+#### Cost
+
+- Two `claude` sessions: the orchestrator ($0.40 shown in its status line) and one lead.
+- The lead ran three subagents: plan-reviewer, a general-purpose builder and code-reviewer.
+- All on `claude-sonnet-5-5`.
+
+#### Clean-up
+
+- Stopped: the orchestrator and its tmux server, the API, worker, web and smee relay, and the
+  agent-browser session.
+- Uninstalled the plugin, removed the marketplace and both options, and deleted the plugin's data
+  folder.
+- Removed the two trust entries added to `~/.claude.json`: the orchestrator's scratch folder and
+  the lead's clone. Also removed the two scratch sessions' transcript folders under
+  `~/.claude/projects/`.
+- Deleted the scratch folders.
+- Kept: the GitHub App and its installation, factory-smoke's issue #1 and PR #2 (merged), the
+  `feat/add-a-contributing-section-to-the-readme` branch on GitHub, Factory's rows in
+  `factory_dev`, and the four lines added to `.env.factory`.
