@@ -105,7 +105,7 @@ const shellQuote = (s) => `'${String(s).replace(/'/g, `'\\''`)}'`;
 const expandHome = (p, home) => (p === '~' ? home : p.startsWith('~/') ? join(home, p.slice(2)) : p);
 // clones_dir from the orchestrator's file: `~` is the home folder, and a relative path is taken
 // from the orchestrator's folder (never from wherever the launcher happens to run).
-const clonesDirOf = (orc, orchestratorDir, home) => resolve(orchestratorDir, expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
+export const clonesDirOf = (orc, orchestratorDir, home) => resolve(orchestratorDir, expandHome(String(orc.clones_dir ?? DEFAULT_CLONES_DIR), home));
 const LEAD_ID = /^[A-Za-z0-9_-]{1,100}$/;
 
 // The lead's settings in a file only the launcher writes, outside the lead's folder:
@@ -564,6 +564,7 @@ export async function relaunchLead({
   // The same trust check as a launch; an untrusted clone blocks the card and starts nothing.
   if (!ensureCloneTrust({ home, clone: worktree, clonesDir, grant: orc.trust_clones === true, claudeConfigDir })) {
     const err = trustNeeded(worktree);
+    if (card.lane === 'blocked') throw fail(`${err.message} (the card is blocked)`);
     try {
       await rpcImpl(creds, 'cards.move', { agent: { leadId: data.lead_id, key: data.key }, cardId: data.card_id, lane: 'blocked', reason: err.blockReason });
     } catch (moveError) {

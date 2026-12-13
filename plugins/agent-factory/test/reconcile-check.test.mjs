@@ -18,7 +18,7 @@ const ago = (ms) => new Date(NOW - ms).toISOString();
 async function setup({ leads = [], cards = {}, lists = {}, alive = [], orc = {} } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'af-rc-')));
   const orchestratorDir = join(root, 'orc');
-  const orcData = { role: 'orchestrator', orchestrator_id: 'orc_1', key: 'fak_o', team_id: 'team_1', max_leads: 2, ...orc };
+  const orcData = { role: 'orchestrator', orchestrator_id: 'orc_1', key: 'fak_o', team_id: 'team_1', max_leads: 2, clones_dir: join(root, 'clones'), ...orc };
   writeSettings(join(orchestratorDir, STATE_FILE), orcData);
   const dirs = leads.map(({ feature, cardId, leadId }) => {
     const dir = join(root, 'clones', 'o', 'r', `af-${feature}`);
@@ -36,8 +36,10 @@ async function setup({ leads = [], cards = {}, lists = {}, alive = [], orc = {} 
     if (!alive.includes(args[2].replace(/^=/, ''))) throw new Error('no session');
     return { stdout: '' };
   };
-  const check = () => reconcileNeeded({ orchestratorDir, orc: orcData, creds: { factoryUrl: f.url, token: 'tok' }, exec, now: NOW });
-  return { f, check };
+  const home = join(root, 'home');
+  mkdirSync(home);
+  const check = () => reconcileNeeded({ orchestratorDir, orc: orcData, creds: { factoryUrl: f.url, token: 'tok' }, exec, now: NOW, home, claudeConfigDir: null });
+  return { f, check, home, dirs };
 }
 
 const lead = (feature, n) => ({ feature, cardId: `card_${n}`, leadId: `lead_${n}` });
@@ -122,6 +124,18 @@ test('no reconcile after /agent-factory:stop', async () => {
   try {
     assert.equal(await s.check(), null);
     assert.deepEqual(s.f.calls, []);
+  } finally {
+    await s.f.close();
+  }
+});
+
+test('a lead waiting for trust wakes the orchestrator only once its folder is trusted', async () => {
+  const card = { id: 'card_1', lane: 'blocked', blockedReason: 'trust needed: run `claude` once in /x, accept, then /exit', lead: { id: 'lead_1', state: 'active' } };
+  const s = await setup({ leads: [lead('a', 1)], cards: { card_1: card } });
+  try {
+    assert.equal(await s.check(), null);
+    writeFileSync(join(s.home, '.claude.json'), JSON.stringify({ projects: { [s.dirs[0]]: { hasTrustDialogAccepted: true } } }));
+    assert.match(await s.check(), /lead/);
   } finally {
     await s.f.close();
   }

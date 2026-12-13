@@ -1312,3 +1312,15 @@ test('a Factory URL with a trailing slash is saved without it', async () => {
     await s.f.close();
   }
 });
+
+test('relaunch of an untrusted lead whose card is already blocked moves nothing', async () => {
+  const l = await standaloneLead({ card: { id: 'card_1', lane: 'blocked', blockedReason: 'trust needed', lead: { id: 'lead_1', state: 'active' } } });
+  try {
+    writeSettings(join(l.orchestratorDir, STATE_FILE), { role: 'orchestrator', clones_dir: join(l.root, 'clones'), trust_clones: false });
+    await assert.rejects(l.relaunch(Date.now()), (e) => e.message === `${TRUST_REASON(l.worktree)} (the card is blocked)`);
+    assert.equal(l.f.calls.some((c) => c.op === 'cards.move'), false);
+    assert.equal(l.starts().length, 0);
+  } finally {
+    await l.f.close();
+  }
+});
