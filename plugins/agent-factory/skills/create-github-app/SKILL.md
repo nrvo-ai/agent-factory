@@ -1,6 +1,6 @@
 ---
 name: create-github-app
-description: Creates a Factory GitHub App for a person through GitHub's manifest flow - checks gh is signed in, asks for a smee webhook channel, the App name, owner and env file, serves a local "Continue to GitHub" page, writes the private key and the GITHUB_* env lines (0600), verifies the App's permissions and events, and optionally creates a public scratch repo with main protected. Use when the person asks to create, register or set up a GitHub App for Factory or for a dev Factory, needs a smoke-test App or scratch repo, or types /agent-factory:create-github-app. Not for installing the App on repos (that is Factory's Setup page), not for starting Factory or the smee relay, and never run by a factory lead.
+description: Creates (registers) a new Factory GitHub App for a person through GitHub's manifest flow - checks gh is signed in, asks for a smee webhook channel, the App name, owner and env file, serves a local "Continue to GitHub" page, writes the private key and the GITHUB_* env lines (0600), verifies the App's permissions and events, and optionally creates a public scratch repo with main protected. Use when the person asks to create, register or set up a GitHub App for Factory or for a dev Factory, needs a smoke-test App or scratch repo, or types /agent-factory:create-github-app. Not for installing the App on repos (that is Factory's Setup page), not for starting Factory or the smee relay, and never run by a factory lead.
 ---
 
 # Create a Factory GitHub App
@@ -39,19 +39,30 @@ own. The person clicks once on GitHub; the plugin's script does the rest on this
    - **Owner**: their own account (default), or an organization they administer (`--owner <org>`).
    - **Factory public URL**: default `http://localhost:5184` (the dev web app). The App's setup and
      OAuth callback are `<public URL>/github/setup`.
-   - **Env file**: default `<Factory checkout>/.env.factory`. Ask where their nrvo checkout is,
-     then check the file is ignored by git: `git -C <checkout> check-ignore -q .env.factory`. If it
-     exits non-zero, it is **not** ignored: stop and ask for another path, or for them to add it
-     to `.gitignore` first. Never write App secrets to a tracked file.
+   - **Env file**: default `<Factory checkout>/.env.factory`. Ask where their nrvo checkout is.
    - **Key file**: default `~/.factory/<app slug>.pem` (the folder is created 0700).
 
-   An existing env file keeps its other lines; every `GITHUB_*` line in it is replaced. Say so
-   before running when the file already exists.
+   **Never write App secrets into a git repo unless git ignores them.** For the env file, whatever
+   path was chosen, and for a key file they chose: let `DIR` be the file's folder (its nearest
+   existing parent if it doesn't exist yet). Run `git -C 'DIR' rev-parse --is-inside-work-tree`.
+   If it prints `true`, the file is inside a work tree: run `git -C 'DIR' check-ignore -q 'FILE'`
+   (the full path). Unless that exits 0, the file is **not** ignored: stop and ask for another
+   path, or for them to add it to `.gitignore` first, then check again. Outside a work tree,
+   nothing more to check.
+
+   An existing env file keeps its other lines; only its `GITHUB_APP_ID`, `GITHUB_APP_SLUG`,
+   `GITHUB_APP_PRIVATE_KEY_PATH`, `GITHUB_WEBHOOK_SECRET`, `GITHUB_APP_CLIENT_ID` and
+   `GITHUB_APP_CLIENT_SECRET` lines are replaced (other `GITHUB_*` lines stay). Say so before
+   running when the file already exists.
 4. **Create.** Run, in the background (it waits for the person's click, up to 15 minutes):
 
    ```bash
-   node "${CLAUDE_PLUGIN_ROOT}/scripts/create-github-app.mjs" --name "<name>" --webhook-url "<smee URL>" --env "<env file>" [--owner <org>] [--public-url <url>] [--key-file <path>]
+   node "${CLAUDE_PLUGIN_ROOT}/scripts/create-github-app.mjs" --name '<name>' --webhook-url '<smee URL>' --env '<env file>' [--owner '<org>'] [--public-url '<url>'] [--key-file '<path>']
    ```
+
+   Put each of the person's values in **single quotes**, as shown, so the shell expands no `$`,
+   backticks or `!` in them. A value can't contain a single quote: if one does, ask for another
+   value. Quote the same way in every command below.
 
    Its first line on stderr is `Open http://127.0.0.1:8799/ …`. Tell the person exactly:
    1. Open `http://127.0.0.1:8799/` in a browser on this machine, signed in to GitHub as the
@@ -73,14 +84,14 @@ own. The person clicks once on GitHub; the plugin's script does the rest on this
    Enter when it asks (the code must not pass through this chat or a command line):
 
    ```bash
-   node "${CLAUDE_PLUGIN_ROOT}/scripts/create-github-app.mjs" --code --env "<env file>" [--key-file <path>]
+   node "${CLAUDE_PLUGIN_ROOT}/scripts/create-github-app.mjs" --code --env '<env file>' [--key-file '<path>']
    ```
 
    Codes work once and expire after an hour.
 5. **Verify.**
 
    ```bash
-   node "${CLAUDE_PLUGIN_ROOT}/scripts/create-github-app.mjs" --verify --env "<env file>"
+   node "${CLAUDE_PLUGIN_ROOT}/scripts/create-github-app.mjs" --verify --env '<env file>'
    ```
 
    It prints one line per permission and event, `ok`, `MISSING` or `TOO LOW`, and
